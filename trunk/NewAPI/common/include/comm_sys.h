@@ -205,7 +205,7 @@ typedef std::uint64_t uint64;
  * @details 根据不同架构使用不同指令：
  * - x86_64: PAUSE (__builtin_ia32_pause)
  * - aarch64: YIELD
- * - riscv64: WFI
+ * - riscv64: NOP（WFI 在 mstatus.TW=1 时会休眠导致自旋锁挂死，故用更安全的 nop，见实现处注释）
  * @warning 在自旋锁循环中使用可降低功耗并提高 SMT 性能
  */
 #ifndef CPU_PAUSE

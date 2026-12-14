@@ -5,7 +5,7 @@
 // GW 登录成功后才可建立 fpga core 链接 (trade_ip/port 由 GW 登录应答回填到 client_info_).
 //
 // 委托/撤单流程:
-//   1. 取队列内存 (que_mth_buf::write_get_mth)
+//   1. 取队列内存 (que_ccw_buf::write_get_mth)
 //   2. 在该内存中直接构造 link_send_event + g1_msg_head + order_req/cancel_req
 //   3. 提交写入 (write_cmt_mth)
 //   队列满立即返回错误, 不阻塞.
@@ -27,7 +27,7 @@
 #include "matomic.h"
 #include "mlog.h"
 #include "mutils.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 
 #include <cstring>
 
@@ -44,7 +44,7 @@ namespace lb_api
   {
 
     int32 ret = init_base(cfg, cb, log);
-    if (ret < 0)
+    if (ret != 0)
     {
       return ret;
     }
@@ -68,8 +68,12 @@ namespace lb_api
     if (unlikely(tdict != 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_order_req: argv wrong,branch_id=" << req.branch_id.data()
-                     << ",fund_account=" << req.fund_account_id.data() << ",client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_direct deal_order_req argv wrong,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data()
+                     << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",px=" << req.order_price
+                     << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << tdict << ",where=fpga_counter_direct::deal_order_req:dict" << end_log;
       return tdict;
     }
 
@@ -81,30 +85,43 @@ namespace lb_api
     if (unlikely(!same_acc && client_info_.fund_account_id[0] != '\0'))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_order_req: account not match,login_branch_id=" << client_info_.branch_id
-                     << ",login_fund_account=" << client_info_.fund_account_id << ",req_branch_id=" << req.branch_id.data()
-                     << ",req_fund_account=" << req.fund_account_id.data() << ",client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_direct deal_order_req account not match,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data()
+                     << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",px=" << req.order_price
+                     << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",login_fund_account=" << client_info_.fund_account_id
+                     << ",err=" << LBAPI_ERR_NO_CUST << ",where=fpga_counter_direct::deal_order_req:acc-match" << end_log;
       return LBAPI_ERR_NO_CUST;
     }
     if (unlikely(lb_common::atomic_load32(&client_info_.fpga_state) != G1_FPGA_USER_STATE_NORMAL))
     {
       lb_common::lb_log_hand tlh(log_);
-      debug_log(tlh) << "fpga_direct deal_order_req: cust fault, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_direct deal_order_req cust fault,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",px=" << req.order_price
+                     << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_COUNTER_OFFLINE << ",where=fpga_counter_direct::deal_order_req:cust-fault" << end_log;
       return LBAPI_ERR_COUNTER_OFFLINE;
     }
     if (unlikely(!client_info_.log_state.is_logined()))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_order_req: not login, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_direct deal_order_req not login,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",px=" << req.order_price
+                     << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_NOT_LOG_CUST << ",where=fpga_counter_direct::deal_order_req:not-login" << end_log;
       return LBAPI_ERR_NOT_LOG_CUST;
     }
     if (unlikely(lb_common::atomic_load32(&trade_link_connect) == 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_order_req: not connected, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_direct deal_order_req not connected,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",px=" << req.order_price
+                     << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_LINK_DISCONNECTED << ",where=fpga_counter_direct::deal_order_req:not-connected" << end_log;
       return LBAPI_ERR_LINK_DISCONNECTED;
     }
 
@@ -123,8 +140,11 @@ namespace lb_api
     if (unlikely(pos <= 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_order_req: queue full, pos=" << pos << ", client_seq_id=" << req.client_seq_id
-                     << end_log;
+      error_log(tlh) << "fpga_direct deal_order_req queue full,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",px=" << req.order_price
+                     << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_SEND_QUEUE_FULL << ",where=fpga_counter_direct::deal_order_req:queue-full" << end_log;
       return LBAPI_ERR_SEND_QUEUE_FULL;
     }
 
@@ -151,9 +171,10 @@ namespace lb_api
     if (unlikely(tdict != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_cancel_req: order_sys_no required (fpga not support private-no cancel), "
-                        "client_req_no="
-                     << req.client_req_no << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_direct deal_cancel_req order_sys_no required,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << tdict << ",where=fpga_counter_direct::deal_cancel_req:dict" << end_log;
       return tdict;
     }
 
@@ -164,30 +185,38 @@ namespace lb_api
     if (unlikely(!same_acc && client_info_.fund_account_id[0] != '\0'))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_cancel_req: account not match,login_branch_id=" << client_info_.branch_id
-                     << ",login_fund_account=" << client_info_.fund_account_id << ",req_branch_id=" << req.branch_id.data()
-                     << ",req_fund_account=" << req.fund_account_id.data() << ",client_req_no=" << req.client_req_no << end_log;
+      error_log(tlh) << "fpga_direct deal_cancel_req account not match,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",login_fund_account=" << client_info_.fund_account_id
+                     << ",err=" << LBAPI_ERR_NO_CUST << ",where=fpga_counter_direct::deal_cancel_req:acc-match" << end_log;
       return LBAPI_ERR_NO_CUST;
     }
     if (unlikely(lb_common::atomic_load32(&client_info_.fpga_state) != G1_FPGA_USER_STATE_NORMAL))
     {
       lb_common::lb_log_hand tlh(log_);
-      debug_log(tlh) << "fpga_direct deal_cancel_req: cust fault, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      debug_log(tlh) << "fpga_direct deal_cancel_req cust fault,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_COUNTER_OFFLINE << ",where=fpga_counter_direct::deal_cancel_req:cust-fault" << end_log;
       return LBAPI_ERR_COUNTER_OFFLINE;
     }
     if (unlikely(!client_info_.log_state.is_logined()))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_cancel_req: not login, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_direct deal_cancel_req not login,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_NOT_LOG_CUST << ",where=fpga_counter_direct::deal_cancel_req:not-login" << end_log;
       return LBAPI_ERR_NOT_LOG_CUST;
     }
     if (unlikely(lb_common::atomic_load32(&trade_link_connect) == 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_cancel_req: not connected, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_direct deal_cancel_req not connected,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_LINK_DISCONNECTED << ",where=fpga_counter_direct::deal_cancel_req:not-connected" << end_log;
       return LBAPI_ERR_LINK_DISCONNECTED;
     }
 
@@ -197,8 +226,10 @@ namespace lb_api
     if (unlikely(pos <= 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_direct deal_cancel_req: queue full, pos=" << pos << ", client_seq_id=" << req.client_seq_id
-                     << end_log;
+      error_log(tlh) << "fpga_direct deal_cancel_req queue full,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_SEND_QUEUE_FULL << ",where=fpga_counter_direct::deal_cancel_req:queue-full" << end_log;
       return LBAPI_ERR_SEND_QUEUE_FULL;
     }
 
@@ -275,7 +306,7 @@ namespace lb_api
       }
       case G1_MSG_SEC_INFO_ANS:
       {
-        if (deal_sec_info_ans(head) < 0)
+        if (deal_sec_info_ans(head) > 1)
         {
           gw_eng_op_->deal_close_link(LINK_TYPE_SPEED_GW, LBAPI_ERR_NO_SEC);
         }
@@ -367,8 +398,7 @@ namespace lb_api
   }
 
   // deal_cust_login: 处理账户登录事件, 构造 fpga 登录消息发送 (log_state_ctl 状态机统一判定)
-  // 成功返回消息长度 (含消息头), 失败返回负数，0-不需重复登陆(幂等/合并/静默终止/下线降级)
-  int32 fpga_counter_direct::deal_cust_login(const acc_login_event_info &req, char *o_buf, int32 buf_len)
+  int32 fpga_counter_direct::deal_cust_login(int32 &o_msglen, const acc_login_event_info &req, char *o_buf, int32 buf_len)
   {
     lb_common::lb_log_hand tlh(log_);
 
@@ -382,10 +412,11 @@ namespace lb_api
       // fpga 直连不支持换账户登录
       // client_info_ 绑定过账户(曾成功登录, 含已登出)后, 异账户登录一律拒绝 ——
       // fgw 侧"同连接不可换号"不变式维持; 同账户流程不受影响, 从未登录过则首登不受限
-      error_log(tlh) << "fpga user login but account not match, not support switch,old_branch_id="
-                     << client_info_.branch_id << ",old_fund_account=" << client_info_.fund_account_id
-                     << ",new_branch_id=" << req.branch_id << ",new_fund_account=" << req.fund_account_id
-                     << ",client_req_no=" << req.cust_req_no << end_log;
+      error_log(tlh) << "fpga user login but account not match, not support switch,op=deal_cust_login,old_acc="
+                     << client_info_.fund_account_id << "/" << client_info_.branch_id
+                     << ",new_acc=" << req.fund_account_id << "/" << req.branch_id
+                     << ",session=" << req.session << ",client_req_no=" << req.cust_req_no
+                     << ",err=" << LBAPI_ERR_NOT_LOG_CUST << ",where=fpga_counter_direct::deal_cust_login:acc-switch" << end_log;
       LoginAns ans;
       build_login_rtn(req, LBAPI_ERR_NOT_LOG_CUST, "fpga direct login,account not match", ans);
       cb_mgr_->on_login(ans);
@@ -398,13 +429,14 @@ namespace lb_api
       int32 ret = client_info_.log_state.clear_pending();
       if (req.user_origin == 1 || ret == 1)
       {
-        info_log(tlh) << "fpga user offline, login ok by 98 degraded,branch_id=" << req.branch_id
-                      << ",fund_account=" << req.fund_account_id << ",client_req_no=" << req.cust_req_no << end_log;
+        info_log(tlh) << "fpga user offline, login ok by 98 degraded,op=deal_cust_login,acc=" << req.fund_account_id
+                      << "/" << req.branch_id << ",session=" << req.session << ",client_req_no=" << req.cust_req_no
+                      << ",where=fpga_counter_direct::deal_cust_login:offline-degraded" << end_log;
         LoginAns ans;
         build_login_rtn(req, 0, NULL, ans);
         cb_mgr_->on_login(ans);
       }
-      return 0;
+      return LBAPI_ERR_COUNTER_OFFLINE;
     }
 
     // 状态机统一判定:
@@ -417,14 +449,15 @@ namespace lb_api
       if (thavelog == 1)
       {
         // 幂等: 登录成功状态下用户重复 login → 直接回调成功 (含 offline 降级场景, 不发后台)
-        info_log(tlh) << "fpga user have login ok,branch_id=" << req.branch_id
-                      << ",fund_account=" << req.fund_account_id << ",session=" << req.session
-                      << ",client_req_no=" << req.cust_req_no << ",user_origin=" << req.user_origin << end_log;
+        info_log(tlh) << "fpga user have login ok,op=deal_cust_login,acc=" << req.fund_account_id
+                      << "/" << req.branch_id << ",session=" << req.session
+                      << ",client_req_no=" << req.cust_req_no << ",user_origin=" << req.user_origin
+                      << ",where=fpga_counter_direct::deal_cust_login:idempotent" << end_log;
         LoginAns ans;
         build_login_rtn(req, 0, NULL, ans);
         cb_mgr_->on_login(ans);
       }
-      return 0; ///< 合并(在途等待首应答)/内部事件静默终止
+      return LBAPI_ERR_NOT_LOG_CUST; ///< 合并(在途等待首应答)/内部事件静默终止
     }
 
     std::memcpy(agw_session_, req.session, sizeof(agw_session_));
@@ -432,16 +465,18 @@ namespace lb_api
     int32 msg_len = static_cast<int32>(sizeof(g1_msg_head) + sizeof(login_req));
     if (buf_len < msg_len)
     {
-      error_log(tlh) << "fpga user login and msg len error,branch_id=" << req.branch_id
-                     << ",fund_account=" << req.fund_account_id << ",session=" << req.session
-                     << ",client_req_no=" << req.cust_req_no << end_log;
+      error_log(tlh) << "fpga user login and msg len error,op=deal_cust_login,acc=" << req.fund_account_id
+                     << "/" << req.branch_id << ",session=" << req.session
+                     << ",client_req_no=" << req.cust_req_no
+                     << ",err=" << LBAPI_ERR_MSG_LEN << ",where=fpga_counter_direct::deal_cust_login:msg-len" << end_log;
       ans_cust_login(req, LBAPI_ERR_BUILD_MSG, "build fast counter login msg error");
       return LBAPI_ERR_MSG_LEN;
     }
     g1_msg_head *head = reinterpret_cast<g1_msg_head *>(o_buf);
     // log_type=1 表示用户登录 (fpga_direct 是单客户, 使用用户登录)
     build_login_msg(req, 1, head);
-    return msg_len;
+    o_msglen = msg_len;
+    return 0;
   }
 
   // ans_cust_login: 引擎同步阶段失败 (connect/组包/发送失败) —— 状态机 clear_pending 作废在途:
@@ -474,6 +509,7 @@ namespace lb_api
                   << ",fund_account=" << msg.fund_account_id << ",session" << msg.session << ",user_id=" << msg.user_id
                   << ",board_no=" << msg.board_no << ",trade_ip=" << msg.trade_ip << ",trade_port=" << msg.trade_port
                   << ",login_time=" << msg.login_time << ",version=" << msg.version << ",sec_state=" << sec_state_
+                  << ",where=deal_log_ans:entry"
                   << end_log;
 
     LoginAns ans;
@@ -495,15 +531,17 @@ namespace lb_api
         int32 ret = delive_fpga_connect();
         if (ret == 0)
         {
-          info_log(tlh) << "user login answer to delive fpga connect ok, branch_id=" << msg.branch_id
-                        << ",fund_account=" << msg.fund_account_id << ",session" << msg.session
-                        << ",trade_ip=" << msg.trade_ip << ",trade_port=" << msg.trade_port << end_log;
+          info_log(tlh) << "user login answer to delive fpga connect ok,acc=" << msg.fund_account_id
+                        << "/" << msg.branch_id << ",session" << msg.session
+                        << ",trade_ip=" << msg.trade_ip << ",trade_port=" << msg.trade_port
+                        << ",where=deal_log_ans:connect-ok" << end_log;
         }
         else
         {
-          error_log(tlh) << "user login answer to delive fpga connect error, branch_id=" << msg.branch_id
-                         << ",fund_account=" << msg.fund_account_id << ",session" << msg.session
-                         << ",trade_ip=" << msg.trade_ip << ",trade_port=" << msg.trade_port << ",ret=" << ret << end_log;
+          error_log(tlh) << "user login answer to delive fpga connect error,acc=" << msg.fund_account_id
+                         << "/" << msg.branch_id << ",session" << msg.session
+                         << ",trade_ip=" << msg.trade_ip << ",trade_port=" << msg.trade_port << ",ret=" << ret
+                         << ",err=" << ret << ",where=deal_log_ans:connect-err" << end_log;
         }
       }
 
@@ -520,17 +558,19 @@ namespace lb_api
       // 登录失败一律不关链 (失败后重连不再重登, 关链无自愈意义)
       if (client_info_.log_state.ans_login_err() == 1)
       {
-        error_log(tlh) << "fpga cust login failed, branch_id=" << msg.branch_id
-                       << ",fund_account=" << msg.fund_account_id << ",session" << msg.session
-                       << ",err_code=" << ans.err_code << ",err_msg=" << ans.err_msg.data()
-                       << ",version=" << msg.version << ",sec_state=" << sec_state_ << end_log;
+        error_log(tlh) << "fpga cust login failed,op=deal_cust_login,acc=" << msg.fund_account_id
+                       << "/" << msg.branch_id << ",session" << msg.session
+                       << ",ctr_err=" << ans.err_code << ",err=" << ans.err_code << ",err_msg=" << ans.err_msg.data()
+                       << ",version=" << msg.version << ",sec_state=" << sec_state_
+                       << ",where=deal_log_ans:login-err" << end_log;
         cb_mgr_->on_login(ans);
       }
       else
       {
         // 无在途迟到失败 (旧请求应答迟到, 在途已被首应答/断链清除): 忽略
-        warning_log(tlh) << "ignore late fpga cust login fail ans without pending,branch_id=" << msg.branch_id
-                         << ",fund_account=" << msg.fund_account_id << ",err_code=" << ans.err_code << end_log;
+        warning_log(tlh) << "ignore late fpga cust login fail ans without pending,acc=" << msg.fund_account_id
+                         << "/" << msg.branch_id << ",ctr_err=" << ans.err_code
+                         << ",where=deal_log_ans:late-fail-ignore" << end_log;
       }
     }
   }

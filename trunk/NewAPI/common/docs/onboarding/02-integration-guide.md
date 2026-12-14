@@ -2,7 +2,7 @@
 purpose: INTEGRATION-GUIDE
 audience: AI agents and humans integrating lbcommon into a business project
 source-of-truth: yes (for CMake/link/namespace conventions)
-last-reviewed: 2026-08-31
+last-reviewed: 2026-11-30
 ---
 
 # Integration Guide：把 lbcommon 接入业务项目
@@ -18,7 +18,7 @@ projects/
 │   ├── CMakeLists.txt
 │   ├── include/
 │   ├── src/
-│   └── lib/liblbcommon.a   (构建产物)
+│   └── lib/               (独立构建 common 时的输出目录)
 ├── my_app/             ← 业务项目
 │   ├── CMakeLists.txt
 │   ├── main.cpp
@@ -35,7 +35,7 @@ projects/
 cmake_minimum_required(VERSION 3.10)
 project(my_app CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # 引入 lbcommon（用相对路径）
@@ -46,9 +46,9 @@ add_executable(my_app main.cpp)
 # 关键：链接 lbcommon（自动带入头文件路径与 pthread/rt/dl）
 target_link_libraries(my_app PRIVATE lbcommon)
 
-# 推荐：与 lbcommon 一致的编译标志（避免 O 级别不一致触发 UB）
+# 推荐：业务目标单独设置所需的目标平台选项
 target_compile_options(my_app PRIVATE
-  -march=native -m64 -D_LINUX -DLINUX -Wall -Wextra)
+  -mpopcnt -m64 -D_LINUX -DLINUX -Wall -Wextra)
 ```
 
 ### 2.2 关键机制
@@ -66,7 +66,7 @@ target_compile_options(my_app PRIVATE
 | ❌ `include_directories(../common/include)` | 已通过 target 传递 |
 | ❌ 显式 `target_link_libraries(my_app pthread rt dl)` | 已通过 lbcommon PUBLIC 传递 |
 | ❌ 自己 `add_library` lbcommon | 会与子目录冲突 |
-| ❌ 把 `common/lib/liblbcommon.a` 直接 `target_link_libraries` | 会丢头文件路径 |
+| ❌ 把 `common/lib/release/liblbcommon.a` 直接 `target_link_libraries` | 会丢头文件路径 |
 | ❌ 复制 `common/include` 到业务项目 | 丢版本控制；更新 lbcommon 不方便 |
 
 ## 3. 命名空间
@@ -85,7 +85,7 @@ target_compile_options(my_app PRIVATE
 
 ### 4.1 静态库（默认）
 
-`lbcommon` 默认编译为**静态库** `lib/liblbcommon.a`。业务项目链接后：
+`lbcommon` 默认编译为**静态库**。Debug 输出到 `lib/debug/liblbcommon.a`，Release 输出到 `lib/release/liblbcommon.a`。输出路径以顶层 `CMAKE_SOURCE_DIR` 为基准：独立构建时在 common 下，按本页模板接入时在 my_app 下。业务项目链接后：
 - ✅ 业务可执行文件是单个二进制，部署简单
 - ⚠️ 多个业务项目链接同一 lbcommon 不会冲突（每个可执行文件自带一份）
 
@@ -99,7 +99,7 @@ add_library(lbcommon SHARED ${COMMON_SRC})   # 而不是 STATIC
 ```
 
 需要注意：
-- 当前 `add_library(lbcommon STATIC ...)` 默认开了 `-fPIC`（见 common/CMakeLists.txt L56），可直接改成 SHARED
+- 当前 `add_library(lbcommon STATIC ...)` 默认开了 `-fPIC`（见 common/CMakeLists.txt 的 POSITION_INDEPENDENT_CODE），可直接改成 SHARED
 - ABI 不保证稳定——升级 lbcommon 后业务项目**必须重新编译**
 - 不要在多个动态库中混合不同版本的 lbcommon
 
@@ -107,23 +107,13 @@ add_library(lbcommon SHARED ${COMMON_SRC})   # 而不是 STATIC
 
 跨进程通信使用 `shmem_pool`、`shm_block_pool`、`shm_data_addr` 时：
 
-> **强制约束**：`shm_data_addr` 的内存布局是 `area_id → data_id → block_id`（结构体声明顺序）。**所有进程必须用同一份 lbcommon 头文件编译**，否则跨进程寻址错乱。
+> **强制约束**：`shm_data_addr` 的内存布局是 `block_id(int16) → data_id(int8) → area_id(int8) → page_id(int32)`（结构体声明顺序）。**所有进程必须用同一份 lbcommon 头文件编译**，否则跨进程寻址错乱。
 
-详见 [内存池.md §5.3](../使用范式/内存池.md#53-三级寻址-shm_data_addr)。
+详见 [内存池.md §4.3](../使用范式/内存池.md#43-四级寻址-shm_data_addr)。
 
 ## 5. 编译选项对齐
 
-业务项目**应当**继承 lbcommon 的关键编译选项，避免 O 级别/优化不一致触发 UB：
-
-| 选项 | 值 | 原因 |
-|------|-----|------|
-| `-march=native` | 必须 | lbcommon 用 SIMD（`_mm_*`）需同指令集 |
-| `-m64` | 必须 | 显式 64 位（lbcommon 内有 int64 位运算） |
-| `-D_LINUX -DLINUX` | 必须 | lbcommon 内部条件编译依赖 |
-| `-O2` 或 `-O3` | 必须 | `atomic_*` 内置在 `-O0` 下未优化 |
-| `-std=c++17` | 必须 | lbcommon 用到 inline variable / structured binding |
-
-> 业务项目用不同 `-march` 编译会导致 lbcommon 的内联函数指令集不一致，触发 illegal instruction 或 UB。**业务项目与 lbcommon 必须用相同 `-march`**。
+库用 C++11 编译，Debug 使用 `-O0`，Release 使用 `-O3`。两者都显式指定 `-m64 -mpopcnt -mprefer-vector-width=256`，未设置 `-march=native` 或 `-mtune=native`。部署目标为支持 POPCNT 的 x86-64 CPU。向量宽度选项只指定编译器偏好。`CMakeLists.txt` 没有指定本机架构或本机调优。业务目标可独立选择优化级别；使用头文件内联代码时也要选择部署 CPU 支持的指令。
 
 ## 6. 信号处理与全局停止
 
@@ -146,21 +136,15 @@ int main() {
 
 ```cpp
 #include <mlog.h>
-
-lb_common::lb_log g_log;
-lb_common::lb_log_hand g_hand;
+#include <mutils.h>
 
 int main() {
-  lb_common::lb_log_attr lattr{};
-  lattr.logdir = "./log";      // 日志目录
-  lattr.lognamemax = 100;      // 单文件大小 MB
-  lattr.loglevel = 1;          // 1=INFO 2=WARN 3=ERROR 4=FATAL
-  lattr.isasync = 1;           // 异步日志
-  g_log.init_log(lattr);
-  g_hand.bind_log(&g_log);
-
-  // 流式 API
-  lb_common::info_log(g_hand) << "服务启动, port=" << 9000 << lb_common::end_log;
+  lb_common::lb_log log;
+  if (log.open_log("./", "app", 1, lb_common::comm_utils::get_date()) < 0)
+    return 1;
+  lb_common::lb_log_hand hand(&log);
+  info_log(hand) << "服务启动, port=" << 9000 << end_log;
+  log.close_log();
 }
 ```
 
@@ -183,7 +167,7 @@ my_app/
 ```cmake
 cmake_minimum_required(VERSION 3.10)
 project(my_app CXX)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_subdirectory(../common ${CMAKE_BINARY_DIR}/lbcommon_build)
@@ -192,7 +176,7 @@ file(GLOB APP_SRC src/*.cpp main.cpp)
 add_executable(my_app ${APP_SRC})
 target_link_libraries(my_app PRIVATE lbcommon)
 target_compile_options(my_app PRIVATE
-  -march=native -m64 -D_LINUX -DLINUX -Wall -Wextra)
+  -mpopcnt -m64 -D_LINUX -DLINUX -Wall -Wextra)
 ```
 
 ## 9. 故障排查
@@ -201,12 +185,12 @@ target_compile_options(my_app PRIVATE
 |------|------|------|
 | `fatal error: aio_tcp.h: No such file` | include 路径未传 | 检查 `target_link_libraries(... lbcommon)` 是否设置；不要用 `target_link_libraries(... liblbcommon.a)` |
 | `undefined reference to pthread_create` | 链 lib 时丢 pthread | 不要绕过 `target_link_libraries(lbcommon)` 直接链 `.a` |
-| `Illegal instruction` 运行时崩溃 | `-march` 与 lbcommon 不一致 | 业务项目加 `-march=native` 与 lbcommon 对齐 |
-| `multiple definition of lb_common::xxx` | 业务项目把 lbcommon 头文件多次 include 进不同 TU | lbcommon 头文件用 `#pragma once`；如仍冲突，检查业务项目内是否手 wrap |
+| `Illegal instruction` 运行时崩溃 | 二进制使用了部署 CPU 不支持的指令 | 核对部署 CPU 与库、业务程序实际使用的指令 |
+| `multiple definition of lb_common::xxx` | 同一非内联定义被重复链接 | 检查是否同时编入库源文件并链接静态库 |
 | 跨进程通信时数据错乱 | 不同进程用了不同版本的 lbcommon 头文件 | 所有进程用同一 git commit |
 
 ## 10. 下一步
 
 - 第一段代码：[01-getting-started.md](./01-getting-started.md)
 - 业务组装模板：[05-business-recipes.md](./05-business-recipes.md)
-- 完整 API：`../common/include/*.h`（47 个 header-only / inline 头文件）
+- 完整 API：`../common/include/*.h`（公开头文件；非内联实现在 src/）

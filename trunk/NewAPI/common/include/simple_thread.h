@@ -24,9 +24,9 @@ namespace lb_common {
  * @brief 简单线程模型类
  *
  * 提供基础的线程管理功能，包括初始化、启动、停止、等待等。
- * 支持两种工作模式：
- * - 忙轮询模式（busy_round > 0）：线程持续检查是否有工作
- * - 等待触发模式（poll_wait_ms > 0）：线程阻塞等待工作触发
+ * 支持两种工作模式（由 init_th 的 busyround 决定）：
+ * - 忙轮询模式（busyround == 0）：线程死循环持续执行 do_work()
+ * - 等待触发模式（busyround > 0）：epoll + trigger() 唤醒，忙处理 loopround 次后阻塞等待
  *
  * @note 使用时需要继承此类并实现以下虚函数：
  * - do_work(): 执行实际工作
@@ -45,7 +45,7 @@ namespace lb_common {
  * };
  *
  * MyWorker worker;
- * worker.init_th(0, -1, 100);  // 使用等待触发模式
+ * worker.init_th(10, -1, 100);  // busyround>0：等待触发模式（trigger() 唤醒）
  * worker.run();
  *
  * // 主线程可以触发worker处理工作
@@ -58,9 +58,8 @@ namespace lb_common {
 class simple_thread {
 protected:
   /**
-   * @brief 默认等待超时时间（毫秒）
-   *
-   * 定义线程等待触发时的默认超时时间
+   * @brief （已停用）历史默认等待超时常量——当前无任何引用；
+   *         实际默认等待超时由 init_th 的 pollms 参数决定（默认 100ms）
    */
 #define SIMPLE_THREAD_WAIT_MS 500
 
@@ -103,13 +102,13 @@ public:
    * 根据参数配置线程的运行模式和属性，包括CPU亲和性、轮询设置等
    *
    * @param[in] busyround 忙轮询轮次，>0触发式+忙轮询次数模式，=0使用死轮询
-   * @param[in] tcpuid CPU亲和ID，-1表示不绑定CPU，>=0绑定到指定CPU核心（必须 < CPU_SETSIZE）
+   * @param[in] tcpuid CPU亲和ID：>0 且 <CPU_SETSIZE 时绑定到指定核心；0 或 -1 均不绑定
    * @param[in] pollms 轮询等待毫秒数，仅在等待触发模式下有效
    * @return int32 0表示成功，负数表示错误码
    *
    * @note 必须在调用run()之前调用此函数进行初始化
-   * @note **不支持重复调用 init_th**：重复调用会覆盖并泄漏 epollfd/evtfd。
-   *       如需重新初始化，应先析构或 close，再调 init_th。
+   * @note **不支持重复调用 init_th**：state!=0 时被拒绝返回 LBERR_OBJ_HAVE_EXIST
+   *       （不会覆盖泄漏）。本类无 close() 方法；重新初始化只能析构重建。
    * @note 忙轮询模式：线程持续执行do_work()，适合CPU密集型任务
    * @note 等待触发模式：线程阻塞等待，通过trigger()唤醒，适合I/O密集型任务
    * @note **loopround 最小值限制**：等待触发模式下，若 busyround < 10，
@@ -124,7 +123,7 @@ public:
    *
    * @return int32 0表示成功，负数表示错误码
    *
-   * @note 调用此函数后，线程开始执行run()或wait_run()
+   * @note 调用此函数后，线程开始执行 busy_run()（忙轮询）或 busy_wait_run()（等待触发）
    * @note 线程启动后会自动屏蔽相关信号
    */
   int32 run();
@@ -157,7 +156,7 @@ public:
     }
     // 修复：原版仅设 state=3,但若 worker 在 epoll_wait(..., pollwaitms) 中阻塞,
     // join() 需要等满 pollwaitms 才返回。显式写 evtfd 立即唤醒 worker。
-    // evtfd 仅在 trigger 模式 (state >=2) 创建,需先判 evtfd 有效性。
+    // evtfd 在 init_th 的等待触发模式（runmod==2）下创建；此处需先判其有效性。
     if (evtfd > 0) {
       uint64 one = 1;
       ssize_t wr = ::write(evtfd, &one, sizeof(one));
@@ -195,7 +194,8 @@ public:
    * 清理线程资源，关闭文件描述符
    *
    * @note 会自动关闭epollfd和evtfd文件描述符
-   * @note 如果线程仍在运行，建议先调用join()等待线程结束
+   * @note 若线程仍在运行（state>=2），析构**自动** to_stop()+join()（阻塞至线程
+   *       退出）——勿在工作线程内析构/delete 自身；析构耗时 = 线程退出耗时
    */
   virtual ~simple_thread() {
     // 修复：原版直接 close(epollfd/evtfd),若 worker 仍在 epoll_wait 中,

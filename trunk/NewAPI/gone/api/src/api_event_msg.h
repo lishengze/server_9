@@ -23,6 +23,15 @@ namespace lb_api
   using lb_common::uint64;
   using lb_common::uint8;
 
+  /// 柜台协议错误码规范化 (api 内部辅助): 若为负值转正值 (正值约定: 0=成功, 非0=错误)
+  /// 部分柜台(如 fpga)错误码为有符号 int32, 可能为负, 进入回调 err_code 前统一转正;
+  /// gw/98 侧为无符号(uint16/32)天然非负, 本函数对其为无操作, 可统一使用。
+  /// 注: 对外公开头 api_errno.h 不应放置内部辅助, 故置于内部头 api_event_msg.h。
+  inline int32_t api_counter_err(int32_t v)
+  {
+    return v < 0 ? -v : v;
+  }
+
   /// ---- api 内部字段长度定义 (多柜台支持: 取各柜台协议最大宽度) ----
   /// 与 api 对外接口一致的直接引用对外常量 (order_trade_type.h 的 MAX_*_LEN);
   /// 大于对外宽度的取柜台协议定义 (branch 取 fpga 的 G1_BRANCHID_LEN=12, err_msg 取 98 临时协议 128)
@@ -55,14 +64,6 @@ namespace lb_api
       std::memset(fund_account_id, 0, sizeof(fund_account_id));
       std::memset(branch_id, 0, sizeof(branch_id));
     };
-    /// 拷贝构造 (按 64-bit 块复制, 避免逐字节)
-    fpga_fundacc_key(const fpga_fundacc_key &src)
-    {
-      *((uint64_t *)(fund_account_id)) = *((uint64_t *)(src.fund_account_id));
-      *((uint64_t *)(&(fund_account_id[8]))) = *((uint64_t *)(&(src.fund_account_id[8])));
-      *((uint64_t *)(branch_id)) = *((uint64_t *)(src.branch_id));
-      *((uint64_t *)(&(branch_id[8]))) = *((uint64_t *)(&(src.branch_id[8])));
-    }
     /// 字符串构造
     fpga_fundacc_key(const char *fund_account, const char *branch)
     {
@@ -115,15 +116,6 @@ namespace lb_api
       }
     }
 
-    /// 拷贝赋值
-    fpga_fundacc_key &operator=(const fpga_fundacc_key &src)
-    {
-      *((uint64_t *)(fund_account_id)) = *((uint64_t *)(src.fund_account_id));
-      *((uint64_t *)(&(fund_account_id[8]))) = *((uint64_t *)(&(src.fund_account_id[8])));
-      *((uint64_t *)(branch_id)) = *((uint64_t *)(src.branch_id));
-      *((uint64_t *)(&(branch_id[8]))) = *((uint64_t *)(&(src.branch_id[8])));
-      return *this;
-    }
     /// 相等比较 (按 64-bit 块)
     bool operator==(const fpga_fundacc_key &src) const
     {
@@ -137,8 +129,6 @@ namespace lb_api
         return false;
       return true;
     }
-    /// 析构
-    ~fpga_fundacc_key() {};
   };
 
   /// 柜台账户键 hash 函数 (按 fund_account_id + branch_id 哈希)
@@ -208,7 +198,7 @@ namespace lb_api
       {
         int32_t t = lb_common::atomic_load32(&log_state);
         if ((t & LOGIN_PENDING_MASK) == LOGIN_PENDING_USER) //!= 0)
-          return LBAPI_ERR_STATE_LIMITED;
+          return -1;
         if ((t & LOGIN_STATE_MASK) != LOGIN_STATE_OK)
           return 0;
 
@@ -442,7 +432,7 @@ namespace lb_api
   /// 现实对象：无
   struct fpga_core_connect_info
   {
-    int32_t trade_port;           ///< core 链接端口（从 fpga login_ans 提取）
+    int32_t trade_port;               ///< core 链接端口（从 fpga login_ans 提取）
     char trade_ip[INNER_IP_ADDR_LEN]; ///< core 链接 IP（从 fpga login_ans 提取）
   };
 

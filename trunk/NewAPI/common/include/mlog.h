@@ -32,22 +32,25 @@
 
 #include "comm_sys.h"
 #include "mlock.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 #include "simple_thread.h"
 
 #include <stdio.h>
 #include <string.h>
-#include <string>
 
 namespace lb_common
 {
 
 /** @brief 日志消息最大长度（含结束符） */
 #define LBLOG_MSG_MAX_LEN 1024
-/** @brief 日志消息可用长度（不含前缀预留空间） */
+/** @brief 日志消息可用长度上限（含 log_pre 写入的前缀；尾部 1000..1023 为闲置区，992..999 为 8 字节零安全区） */
 #define LBLOG_MSG_AVAIL_LEN 1000
 /** @brief 日志文件路径最大长度 */
 #define LBLOG_FILE_PATH_LEN 256
+/** @brief 组装带日期/序号文件名的临时缓冲宽度：基础路径 255 + "_%d_%d.log"
+ *  最坏约 27 字节，256 装不下（会截断文件名），取 +32 留余量——超长
+ *  路径不再截名，交 fopen 自然失败（各调用点有判空守卫） */
+#define LBLOG_TMPNAME_LEN (LBLOG_FILE_PATH_LEN + 32)
 
   /**
    * @brief 日志处理类的前向声明
@@ -78,18 +81,23 @@ namespace lb_common
      */
     struct log_que_head
     {
-      int32 alen;   ///< 日志内容长度（不含头部）
+      int32 alen;   ///< 整条记录长度（= sizeof(log_que_head) + msglen，含本头部；read_cmt 按 alen 推进——
+                    ///< 队列按 ALIGN_UP(alen+16, 8) 记账，段头由队列自理，alen 语义与无段头队列一致）
       int32 clevel; ///< 日志级别
     };
 
-    que_mth_buf *pq;                    ///< 日志队列缓冲区指针（NULL=同步模式）
+    que_ccw_buf *pq; ///< 日志队列缓冲区指针（NULL=同步模式）。检查提交写
+                     ///< 变长队列：多线程打日志写者不死等慢写者；每条
+                     ///< 占 ALIGN_UP(alen+16, 8)——含队列 16 字节段头，
+                     ///< 同 quesize 字节容量下可装条数比无段头队列少约
+                     ///< 16/均值条长（log_que_head 是消息自带前缀，不算）
     int32 level;                        ///< 当前日志输出级别，只输出 <= level 的消息
     int32 date;                         ///< 当前日期（YYYYMMDD 格式），用于日志文件按日切换
     cmutex filelock;                    ///< 文件操作互斥锁，保护 fp 的并发写入
     int32 fileno;                       ///< 下一个文件编号（亦即已打开文件数，0 基）；
                                         ///< open_log/change_date 开完文件后 ++，write_file 用它做新文件名、成功后再 ++
     int32 linenum;                      ///< 当前文件已写入行数
-    int32 flush_interval;               ///< 异步模式下后台刷盘行数间隔（0=仅切文件时 flush）
+    int32 flush_interval;               ///< 刷盘行数间隔（同步/异步两模式共用；0=仅切文件时 flush）
     int64 drop_count;                   ///< 异步模式因队列满而丢弃的日志条数
     FILE *fp;                           ///< 当前打开的日志文件指针
     char pathname[LBLOG_FILE_PATH_LEN]; ///< 日志文件基础路径名
@@ -172,12 +180,12 @@ namespace lb_common
      * @param[in] curdate 当前日期（YYYYMMDD）
      * @param[in] quesize 队列大小（字节），0=同步模式，>0=异步模式
      * @param[in] cpuid 后台线程绑定的 CPU ID，-1 表示不绑定
-     * @param[in] flush_interval 异步模式下后台刷盘行数间隔（0=不自动 flush，
-     *                          默认 LOG_FILE_LINE_MAXNUM 仅在切文件时 flush）
+     * @param[in] flush_interval 刷盘行数间隔（同步/异步两模式共用；0=不自动 flush，
+     *                          仅在切文件时 flush）
      * @return 0=成功，<0=失败
      */
     int32 open_log(const char *path, const char *tprename, int32 loglevel, int32 curdate, int32 quesize = 0,
-                   int32 cpuid = -1, int32 flush_interval = 0);
+                   int32 bind_cpu = -1, int32 flush_interval = 0);
 
     /**
      * @brief 切换日志文件日期
@@ -209,7 +217,7 @@ namespace lb_common
     void close_log();
 
     /** @brief 构造函数，初始化所有成员为零/NULL */
-    lb_log() : pq(NULL), level(0), date(0), fileno(0), linenum(0), fp(NULL), flush_interval(0)
+    lb_log() : pq(NULL), level(0), date(0), fileno(0), linenum(0), flush_interval(0), fp(NULL)
     {
       atomic_store64(&drop_count, 0);
     };
@@ -223,7 +231,7 @@ namespace lb_common
    *
    * 每个线程应使用独立的 lb_log_hand 实例。
    * 提供流式日志 API（通过 << 运算符和 end_log 宏），
-   * 内部维护一个 512 字节的缓冲区，积累日志内容后整体提交到 lb_log。
+   * 内部维护一个 1024 字节（LBLOG_MSG_MAX_LEN）的缓冲区，积累日志内容后整体提交到 lb_log。
    *
    * 使用示例：
    * @code
@@ -242,7 +250,7 @@ namespace lb_common
 
     /**
      * @brief 判断当前消息级别是否被屏蔽
-     * @return TRUE=消息级别高于输出阈值，不输出
+     * @return TRUE=消息级别数值**低于**输出阈值（更详细的调试级消息被过滤），不输出
      */
     FORCE_INLINE BOOL no_log() { return wrlevel > curlevel; }
 
@@ -328,8 +336,9 @@ namespace lb_common
     /**
      * @brief 判断字符是否为可安全打印的字符
      *
-     * 可安全打印的字符包括：数字、字母、常见标点符号。
-     * 不安全字符（如控制字符）将转为数字形式输出。
+     * 白名单：数字、大小写字母与 `, = ; : 空格 [ ] ( ) { }`。
+     * 其余字符（含 . - _ 等"常见标点"与控制字符）一律经 operator<<(char)
+     * 转为十进制数值输出（如 << '.' 打印 46）。
      *
      * @param[in] val 待判断的字符
      * @return TRUE=可安全打印，FALSE=需要转为数字形式
@@ -521,13 +530,6 @@ namespace lb_common
       return *this;
     }
 
-    /** @brief 流式输出 std::string */
-    lb_log_hand &operator<<(const std::string &val)
-    {
-      log_str(val.c_str());
-      return *this;
-    }
-
     /** @brief 流式输出 int64 */
     lb_log_hand &operator<<(int64 val)
     {
@@ -610,10 +612,11 @@ namespace lb_common
     /**
      * @brief 初始化日志句柄
      *
-     * 关联到指定的 lb_log 实例并设置日志输出阈值。
+     * 关联到指定的 lb_log 实例。
      *
      * @param[in] plog 关联的 lb_log 实例指针
-     * @param[in] mylevel 本句柄的日志输出阈值，0 表示使用 lb_log 的全局级别
+     * @param[in] mylevel 仅作为初始 curlevel（每次 log_begin 即被消息级别覆盖）；
+     *                    输出阈值始终取 lb_log 全局级别——本参数无独立过滤效果
      */
     void init(lb_log *plog, int32 mylevel = 0);
 

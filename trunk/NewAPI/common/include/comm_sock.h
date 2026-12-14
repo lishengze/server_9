@@ -67,7 +67,7 @@ struct channel_attr {
   int32 recvsockbuflen; ///< 系统套接字的接收缓存大小
   int32 sendsockbuflen; ///< 系统套接字的发送缓存大小
   int32 tcpdelayack;    ///< TCP禁用Nagle算法标志，1=禁用减少小包延迟
-  int32 sendrecvtime;   ///< 收发超时时间（秒），默认5秒
+  int32 sendrecvtime;   ///< 收发超时时间（秒）——无默认值，须调用方显式设置；仅在 >=1 时设置 SO_RCVTIMEO/SO_SNDTIMEO（且本库 socket 最终均 set_non_block，该超时实际不生效）
   int32 localloop;      ///< 是否支持本地回环，UDP组播使用，1=支持
 };
 
@@ -344,9 +344,9 @@ public:
   static int32 get_eth_name(char *o_name, int32 namelen, const char *ethip);
 
   /**
-   * @brief 获取网卡名称
+   * @brief 根据网卡名获取 IPv4 地址
    *
-   * 根据IP地址查找对应的网卡接口名称。
+   * 遍历网卡接口，按名称匹配后输出该网卡的 IPv4 地址字符串。
    *
    * @param[out] o_ip 输出的网卡IPv4地址缓冲区
    * @param[in] ip_len 缓冲区长度

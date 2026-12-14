@@ -65,7 +65,7 @@ int32 link_timer_op<TLink, TEngine>::init_timer(TLink *link, TEngine *engine, in
 template <class TLink, class TEngine> int32 link_timer_op<TLink, TEngine>::add_timer_poll(lb_common::mthread *th) {
   struct itimerspec newtm;
   newtm.it_value.tv_nsec = 0;
-  newtm.it_value.tv_sec = interval_ * 2;
+  newtm.it_value.tv_sec = interval_;
   newtm.it_interval.tv_nsec = 0;
   newtm.it_interval.tv_sec = interval_;
   if (timerfd_settime(timer_fd_, 0, &newtm, NULL) < 0) {
@@ -88,7 +88,7 @@ int32 link_timer_op<TLink, TEngine>::delive_link_event(int16 event_type, int32 e
   if (event_type < LINK_EVENT_TYPE_SEND_HEART || event_type > LINK_EVENT_TYPE_LINK_CONNECT) {
     return LBAPI_ERR_UNSUPPORTED_TYPE;
   }
-  lb_common::que_mth_buf *tpq = engine_->get_queue();
+  lb_common::que_ccw_buf *tpq = engine_->get_queue();
   link_engine_outop *op = engine_->get_out_op();
   if (NULL == tpq) {
     return LBAPI_ERR_UNSUPPORTED_OP;

@@ -1,0 +1,270 @@
+{
+  "name": "gewei_fast_reject",
+  "deadline_ms": 25000,
+  "environment": {
+    "schema_version": 1,
+    "pair": "98+gewei",
+    "limits": {
+      "deadline_ms": 20000
+    },
+    "endpoints": [
+      {
+        "group": "g1",
+        "id": "c98",
+        "role": "c98",
+        "port": 0
+      },
+      {
+        "group": "g1",
+        "id": "gewei",
+        "role": "gewei",
+        "port": 0
+      }
+    ],
+    "clients": [
+      {
+        "group": "g1",
+        "id": "c1",
+        "fields": {
+          "fund_account_id": "F001",
+          "cust_id": "C001",
+          "branch_id": "B001",
+          "account_id": "A001",
+          "password": "test",
+          "board_no": 1,
+          "user_id": 1,
+          "session_id": 101
+        }
+      }
+    ],
+    "templates": {
+      "agw_ok": {
+        "protocol": "98",
+        "message": 3,
+        "fields": {
+          "heart_bt_int": 5
+        }
+      },
+      "account_ok": {
+        "protocol": "98",
+        "message": 800006,
+        "fields": {
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "fund_account_array": [
+            {
+              "fund_account_id": {
+                "from": "client.fund_account_id"
+              },
+              "branch_id": {
+                "from": "client.branch_id"
+              },
+              "account_array": [
+                {
+                  "account_id": {
+                    "from": "client.account_id"
+                  },
+                  "market_id": 101
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "98_heartbeat": {
+        "protocol": "98",
+        "message": 0,
+        "fields": {}
+      },
+      "fast_ok": {
+        "protocol": "gewei",
+        "message": 2001,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "account_id": {
+            "from": "client.account_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "agw_seq_id": 0,
+          "error_code": 123
+        }
+      },
+      "fast_heartbeat": {
+        "protocol": "gewei",
+        "message": 3,
+        "fields": {}
+      }
+    },
+    "rules": [
+      {
+        "id": "agw",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 3
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "agw_ok"
+          }
+        ],
+        "scope": "group",
+        "min_hits": 1
+      },
+      {
+        "id": "sync",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 5
+        },
+        "steps": [
+          {
+            "action": "replay"
+          }
+        ],
+        "scope": "group",
+        "min_hits": 1
+      },
+      {
+        "id": "account",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 800005
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "account_ok"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "98_heartbeat",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 0
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "98_heartbeat"
+          }
+        ],
+        "scope": "group"
+      },
+      {
+        "id": "fast_login",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "gewei",
+          "meta.message": 1001
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "fast_ok"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "fast_heartbeat",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "gewei",
+          "meta.message": 3
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "fast_heartbeat"
+          }
+        ],
+        "scope": "group"
+      }
+    ]
+  },
+  "api": {
+    "g1": {
+      "need_multi_cust": 0
+    }
+  },
+  "steps": [
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "start",
+        "id": "start"
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "operation": "start",
+        "result": 0
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "login",
+        "id": "login",
+        "args": {
+          "fund_account_id": "F001",
+          "cust_id": "C001",
+          "branch_id": "B001",
+          "account_id": "A001",
+          "password": "test",
+          "client_req_no": 101
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "operation": "login",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "login",
+        "fields.fund_account_id": "F001",
+        "fields.err_code": 123
+      }
+    },
+    {
+      "action": "wait_server",
+      "match": {
+        "pending_required": 0
+      }
+    },
+    {
+      "action": "finish"
+    }
+  ]
+}

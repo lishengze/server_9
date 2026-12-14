@@ -28,8 +28,8 @@ namespace lb_common
   /**
    * @brief 异步UDP连接模板类
    * @tparam B 缓冲区类型，由RC 决定，如果RC为aio_recv_buf，则B为char;
-   * 如果RC为aio_recv_pool，则B为fix_pool; 如果RC为aio_recv_que，则B为
-   * que_swr_buf
+   * 如果RC为aio_recv_pool，则B为pool_fixed; 如果RC为aio_recv_que，则B为
+   * que_seq_buf
    * @tparam RC 接收控制类型
    *
    * 该类提供了一个完整的异步UDP连接实现，包括：
@@ -130,7 +130,8 @@ namespace lb_common
      * @brief 发送消息
      * @param[in] pmsg 消息缓冲区
      * @param[in] len 消息长度
-     * @return int32 成功返回发送字节数，失败返回错误码
+     * @return int32 成功返回发送字节数；0=EAGAIN 且未发出任何字节（非成功非错误）；
+     *         负数返回错误码
      */
     FORCE_INLINE int32 send_msg(char *pmsg, int32 len) { return ch.send_msg(pmsg, len); }
 
@@ -166,8 +167,8 @@ namespace lb_common
 
     /**
      * @brief 接收并调用回调处理消息
-     * @return int32  >0 接收到数据并处理成功；=0 通道正常但无数据；<0
-     * 数据处理错误或接收错误
+     * @return int32  >0 接收到数据（含 deal_msg 返回 0 半包未处理）；=0 通道正常但无数据；
+     *         <0 数据处理错误或接收错误
      */
     int32 deal_recv()
     {
@@ -189,7 +190,8 @@ namespace lb_common
         else if (dlen < 0)
         {
           f_ch->deal_ch_error(this, AIO_CHERR_TYPE_DEAL, dlen);
-          // recvlen 未定义 + aio_recv_pool use-after-free + aio_recv_que 已在 cmt_deal 内处理。
+          // deal_msg 出错消息流已乱。cmt_deal(dlen<0)：buf/pool 仅置 recvlen=0
+          // （不释放槽位，无 UAF）；que 把残余字节发布给读者（非丢弃）。
           rlen = LBERR_OBJ_MOD_FAIL;
         }
       }
@@ -203,8 +205,8 @@ namespace lb_common
     /**
      * @brief 判断接收的消息是否存在未处理的
      *
-     * @return true 处理完成
-     * @return false 处理未完成
+     * @return 对 udp_buf_ch / udp_mtu_pool_ch 恒 true（缓存类真判定已被注释，
+     *         勿据此判断残留）；仅 udp_que_ch（aio_recv_que）为真判定
      */
     FORCE_INLINE bool is_recv_complete() { return buf.is_complete(); }
 
@@ -499,6 +501,6 @@ namespace lb_common
   /**
    * @brief UDP队列通道类型定义
    */
-  typedef aio_udp<que_swr_buf, aio_recv_que> udp_que_ch;
+  typedef aio_udp<que_seq_buf, aio_recv_que> udp_que_ch;
 
 } // namespace lb_common

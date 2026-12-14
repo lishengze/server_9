@@ -32,7 +32,7 @@ void csv_reader::close() {
   std::memset(read_buf, 0, sizeof(read_buf));
 }
 
-// 打开CSV文件，解析表头构建kv_map
+// 打开CSV文件，解析表头构建 kv_list
 int32 csv_reader::open(const char *filename) {
   // 参数校验
   if (filename == NULL || *filename == '\0') {
@@ -100,7 +100,7 @@ int32 csv_reader::open(const char *filename) {
     return 0;
   }
 
-  // 分割表头，构建kv_map
+  // 分割表头，构建 kv_list
   std::vector<char *> cols;
   // 调用split：返回值是遍历的字符长度，段数取cols.size()
   int32 traverse_len = cstr_utils::split(cols, line_start, ',');
@@ -117,7 +117,7 @@ int32 csv_reader::open(const char *filename) {
   return 0;
 }
 
-// 解析缓存中的完整行，更新kv_map的val
+// 解析缓存中的完整行，更新 kv_list 各列的 val
 int32 csv_reader::parse_line() {
   if (m_file == NULL) {
     return LBERR_OBJ_NOT_HAVE; // 文件未打开
@@ -143,7 +143,7 @@ int32 csv_reader::parse_line() {
         parse_len = line_end - read_buf + 1;
 
         line_start = cstr_utils::trim(unparse_start); // 去除首尾空白
-        if (line_start[0] != '\0') {                  // 非空行作为表头
+        if (line_start[0] != '\0') {                  // 非空行作为数据行
           break;
         } else {
           continue;
@@ -433,7 +433,7 @@ int32 csv_reader::read(const char *item_name, double &o_val) {
   return 0;
 }
 
-// 打开CSV文件（支持新建/追加，默认覆盖原有内容）
+// 打开CSV文件（is_add：0=覆盖原有内容，非 0=追加；无默认值，必填）
 int32 csv_writer::open(const char *filename, int32 is_add) {
   if (filename == NULL || *filename == '\0') {
     return LBERR_ARGV_WRONG;
@@ -514,7 +514,7 @@ int32 csv_writer::write_line(char *line_data, int32 data_len) {
   return 0;
 }
 void csv_writer::sync_line() {
-  // 且与 write_line/close 并发时不安全。
+  // 与 write_line/close/open 持同一把 cmutex，已互斥串行化，并发安全。
   clock_guard<cmutex> tlg(m_lock);
   if (m_file != NULL) {
     std::fflush(m_file);

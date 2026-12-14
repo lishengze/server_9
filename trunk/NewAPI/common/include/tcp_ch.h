@@ -63,7 +63,8 @@ namespace lb_common
 		 * @brief TCP通道完全关闭回调
 		 *
 		 * 多线程下，各线程都结束使用，用户在此可释放此对象资源或对象。
-		 * 链接失败后，也会调用此函数。
+		 * 注意：仅异步连接（connect_ch 返回 0）后续失败会经本回调通知；
+		 * 同步失败（connect_ch 返回 <0）不触发任何回调——调用方须按返回值自行清理。
 		 *
 		 * @param[in] pch TCP通道指针
 		 * @param[in] errcode 错误码
@@ -229,7 +230,8 @@ namespace lb_common
 
 		/**
 		 * @brief 检查是否已关闭
-		 * @return bool 已关闭返回true，否则返回false
+		 * @return bool 关闭中（CLOSING）或已关闭（CLOSED）均返回 true——
+		 *         CLOSING 期间 deal_tcp_closed 尚未触发，据此回收资源会偏早
 		 */
 		FORCE_INLINE bool is_close() const { return thctl.is_close(); }
 
@@ -370,7 +372,8 @@ namespace lb_common
 		/**
 		 * @brief 处理监听接受连接
 		 *
-		 * 返回<0，底层认为出错，自动关闭通道。
+		 * 返回<0 时底层只 close 本次 accept 的 fd，监听通道自身继续运行
+		 * （不会自动关闭监听通道）。
 		 *
 		 * @param[in] plistench 监听通道指针
 		 * @param[in] clientaddr 客户端地址
@@ -437,7 +440,8 @@ namespace lb_common
 		 * @brief 接受监听连接
 		 * @param[out] o_fd 输出文件描述符
 		 * @param[out] o_addr 输出地址
-		 * @return int32 成功返回1，失败返回错误码
+		 * @return int32 1=接受成功；0=当前无待处理连接（EAGAIN/ECONNABORTED/EMFILE 退避）；
+		 *         <0=失败返回错误码
 		 */
 		int32 accept_listen(int32 &o_fd, csock_addr &o_addr);
 

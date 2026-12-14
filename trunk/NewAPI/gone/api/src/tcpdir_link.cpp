@@ -57,8 +57,7 @@ namespace lb_api
   // ---- init: 配置参数, 暂不连接 (start_recv 时才 init stack + connect) ----
   template <class TFastCounter>
   int32 tcpdir_link<TFastCounter>::init(lb_common::lb_log *tlog, TFastCounter *tfst, const char *solarflare_iface,
-                                        int16 link_type, int32 once_recv_len, int32 check_interval,
-                                        int32 max_same_addr_fails)
+                                        int16 link_type, int32 once_recv_len, int32 check_interval)
   {
     if (nullptr == solarflare_iface || solarflare_iface[0] == '\0')
     {
@@ -70,7 +69,7 @@ namespace lb_api
     link_type_ = link_type;
     check_interval_ = static_cast<uint16>(check_interval);
     once_recv_len_ = once_recv_len;
-    reconn_.init(static_cast<int16>(max_same_addr_fails));
+    reconn_.init(0);
     std::memset(&addrs_, 0, sizeof(addrs_));
     log_ = tlog;
 
@@ -175,7 +174,7 @@ namespace lb_api
       info_log(tlh) << "tcpdirect link connect ok,link_type=" << link_type_ << ",have_switch=0"
                     << ",remote_ip=" << addrs_.ip << ",remote_port=" << addrs_.port << end_log;
       ret = counter_->deal_link_connect(link_type_, 0);
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         ch_.close_ch(ret);
         error_log(tlh) << "counter deal tcpdirect link connect error,link_type=" << link_type_

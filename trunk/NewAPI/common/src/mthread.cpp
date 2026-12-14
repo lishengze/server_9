@@ -96,8 +96,8 @@ namespace lb_common
 
   int32 mthread::init_th(int32 id, int32 max_poll_num, int32 eventq_size, int32 eventq_loop_num, int32 twaitms)
   {
-    // 重复调用会覆盖并泄漏 evtfd/epollfd。
-    // 如需重新初始化，应先调用 destroy()，再调 init_th。
+    // state 非 0 的重复调用被拒绝返回 LBERR_OBJ_HAVE_EXIST（不覆盖不泄漏）；
+    // 如需重新初始化，应先 destroy() 再 init_th。
     if (state == DynThread_State_Init || state == DynThread_State_Running ||
         (state & DynThread_State_ToStop) != 0)
     {
@@ -274,8 +274,8 @@ namespace lb_common
     {
       if (i == exid)
         continue;
-      // 修复：原版注释掉 is_running() 检查,会把事件分配给未启动/已停止的线程,
-      // 事件滞留 eventq 永不被 drain。恢复过滤,确保只分配给运行中的线程。
+      // 注意：is_running() 过滤当前未启用（下方检查处于注释状态）——事件可能
+      // 被分配给未启动/已停止的线程，滞留 eventq 不被 drain。
       // if (!ths[i].is_running())
       //  continue;
       pth = ths + i;

@@ -78,12 +78,10 @@ namespace lb_api
     /// @param solarflare_iface   solarflare 网卡名
     /// @param link_type          链接类型 (tcpdirect_engine 固定为 LINK_TYPE_SPEED_TRADE)
     /// @param once_recv_len      一次调用recv 的输入长度，不同柜台和链接数值不同，建议 max(委托推送，成交推送)*N(2,3,4)
-    /// @param check_interval     心跳/重连检查共用间隔 (秒, 0=不启用); 调用侧传入完整
-    ///                           heartbeat_interval (非减半值, timer 由 link_timer_op 以其
-    ///                           一半频率检查, 见 ARCHITECTURE §7.2)
-    /// @param max_same_addr_fails 重连失败次数，切换地址
+    /// @param check_interval     心跳、重连与定时检查共用间隔(秒)，取配置heartbeat_interval；
+    ///                           定时器首次触发和后续检查均等待一个完整间隔。
     int32 init(lb_common::lb_log *tlog, TFastCounter *tfst, const char *solarflare_iface, int16 link_type,
-               int32 once_recv_len, int32 check_interval, int32 max_same_addr_fails = 0);
+               int32 once_recv_len, int32 check_interval);
 
     /// 设置地址 (初始化时或处理链接事件时、建立链接前调用, 与 connect 同线程; 单一地址)
     /// 语义: 永远保存最新设置的地址 (ip+port 判重, 重复设置返回成功)
@@ -92,7 +90,7 @@ namespace lb_api
 
     /// 重连 (被 link_timer_op 通过 check_reconnect 触发)
     /// @param need_switch  0=不切地址, 1=切换到备地址 (tcpdir_link 不支持, 仅占位)
-    /// @return 0 成功发起重连, 负数错误码
+    /// @return 0 成功发起重连, 非零错误码
     int32 connect(int32 recv_pool_num, int32 need_switch = 0, lb_common::mthread *recv_th = NULL);
 
     /// 关闭链接

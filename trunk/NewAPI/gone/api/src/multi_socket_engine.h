@@ -22,7 +22,7 @@
 #include "link_timer_op.h"
 #include "mlog.h"
 #include "mthread.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 #include "wait_poll.h"
 #include "wait_wake.h"
 
@@ -69,7 +69,7 @@ public:
   void close();
 
   /// 获取发送队列 (供柜台类 / api_impl 注入)
-  lb_common::que_mth_buf *get_queue() { return &send_queue_; }
+  lb_common::que_ccw_buf *get_queue() { return &send_queue_; }
 
   link_engine_outop *get_out_op() { return &link_outop_; }
 
@@ -105,7 +105,7 @@ protected:
 
   int32 send_poll_num_;               ///< 发送轮询批量数 (从 cfg 拷贝)
   int32 recv_poll_num_;               ///< 接收轮询批量数 (从 cfg 拷贝)
-  lb_common::que_mth_buf send_queue_; ///< 发送队列（柜台类 / 极速引擎 共享）
+  lb_common::que_ccw_buf send_queue_; ///< 发送队列（柜台类 / 极速引擎 共享）
   lb_common::event_wake queue_wake_;  ///< 发送队列触发事件
   int32 queue_dealing_;               ///< 发送队列处理中 (跨线程访问, 经 atomic_load32/atomic_store32 原子读写)
 

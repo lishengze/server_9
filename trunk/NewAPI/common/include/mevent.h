@@ -49,8 +49,15 @@ public:
 struct event_info {
   /** @brief 事件处理器指针 */
   event_op *op;
-  /** @brief 事件数据缓冲区，大小为56字节,必须为POD 类型 */
-  char buf[56];
+  /** @brief 事件数据缓冲区，大小为48字节,必须为POD 类型
+   *  @note 曾为 56 字节，2026-11-16 缩为 48（配合 mthread 事件队列换
+   *        que_ccw_fixed：队列项 = 8 字节完成牌 + 56 字节本结构 = 64
+   *        字节整，牌与数据同落一个缓存行）。外部已用方升级前须自查
+   *        各事件投递点载荷 ≤48 字节——tcp_ch/udp_ch 的 delive_ch_event
+   *        按 sizeof(buf) 硬拦超限，原先 49~56 字节能投递的会开始
+   *        拒收报错（LBERR_OBJ_WRITE_FAIL）
+   */
+  char buf[48];
 };
 
 /**

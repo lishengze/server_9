@@ -4,13 +4,13 @@
  * @file udp_ch.h
  * @brief UDP通道通信模块
  *
- * 提供UDP通道的管理功能，支持单播、组播和广播模式。
+ * 提供UDP通道的管理功能，支持单播与组播模式（广播未实现：未设置
+ * SO_BROADCAST，发往广播地址将得到 EACCES/LBERR_OBJ_WRITE_FAIL）。
  * 包含连接状态管理、数据收发、事件处理等完整功能。
  *
  * 主要特性：
  * - UDP单播通道管理
  * - UDP组播通道管理
- * - UDP广播通道管理
  * - 事件驱动架构
  * - 线程安全的状态管理
  * - 高性能数据收发
@@ -19,7 +19,6 @@
  * - UDP客户端应用
  * - UDP服务器应用
  * - 组播通信应用
- * - 广播通信应用
  * - 实时音视频传输
  */
 
@@ -155,7 +154,8 @@ public:
 
   /**
    * @brief 检查是否已关闭
-   * @return bool 已关闭返回true，否则返回false
+   * @return bool 关闭中（CLOSING）或已关闭（CLOSED）均返回 true——
+   *         CLOSING 期间 deal_udp_closed 尚未触发，据此回收资源会偏早
    */
   FORCE_INLINE bool is_close() const { return thctl.is_close(); }
 

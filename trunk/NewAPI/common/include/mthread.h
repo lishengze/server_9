@@ -24,11 +24,11 @@
 
 #include "matomic.h"
 #include "mevent.h"
-#include "que_mth_fixed.h"
+#include "que_ccw_fixed.h"
 #include "wait_poll.h"
 #include <pthread.h>
 #include <sched.h>
-#include <atomic>
+#include <stdatomic.h>
 
 namespace lb_common
 {
@@ -56,7 +56,7 @@ namespace lb_common
 #define DynThread_State_ToStop 4
 
     wait_poll_multi waitpoll;         ///< epoll轮询器
-    que_mth_fixed<event_info> eventq; ///< 事件队列
+    que_ccw_fixed<event_info> eventq; ///< 事件队列（定长 event_info 项，检查提交：快写者不死等由后到者扫链收尾；队列项 64 字节整=完成牌+事件同一缓存行）
 
     int32 waitms;          ///< 等待超时时间
     int32 eventq_busy_num; ///< 忙轮询时处理的事件数量
@@ -95,7 +95,7 @@ namespace lb_common
     /**
      * @brief 提交事件
      *
-     * 提交已处理的事件，并更新负载统计。
+     * 提交已处理的事件；队列将排空时唤醒 epoll（负载统计在 add/remove/delete 处更新，本函数不涉及）。
      *
      * @param[in] get_pos 事件在队列中的位置
      */
@@ -250,7 +250,7 @@ namespace lb_common
      *
      * 创建并启动线程，设置CPU亲和性。
      *
-     * @return int32 成功返回1，失败返回负数
+     * @return int32 成功返回0，失败返回负数错误码
      */
     int32 run();
 
@@ -340,7 +340,7 @@ namespace lb_common
      *
      * 处理事件队列中的待处理事件。
      *
-     * @return bool 队列非空且处理成功返回true，队列为空返回false
+     * @return bool true=队列已排空（读到空）；false=本批处理达 eventq_busy_num 条仍未排空
      */
     bool deal_queue();
     /**
@@ -392,8 +392,9 @@ namespace lb_common
      *
      * 根据线程ID获取对应的线程实例。
      *
-     * @param[in] thid 线程ID
-     * @return mthread* 线程指针，失败返回NULL
+     * @param[in] thid 线程ID（必须在 [0, num)）
+     * @return mthread* 线程指针——不存在 NULL 返回：Debug 下越界 assert 中止，
+     *         Release（NDEBUG）下返回越界指针，调用方必须自行保证 thid 范围
      */
     FORCE_INLINE mthread *get_thread(int32 thid) const
     {
@@ -461,7 +462,8 @@ namespace lb_common
     /**
      * @brief 停止所有线程
      *
-     * 设置所有线程的停止标志。
+     * 逐线程 join()（内部自动 to_stop），阻塞至全部线程退出。
+     * 禁止在池的工作线程内调用（对自身 pthread_join 死锁）。
      */
     void stop();
 

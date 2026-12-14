@@ -14,7 +14,7 @@
 #include "api_event_msg.h"
 #include "comm_sys.h"
 #include "mlog.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 
 namespace lb_api {
 
@@ -45,7 +45,7 @@ public:
   void close() {}
 
   /// 获取发送队列 (供柜台类 / api_impl 注入)
-  lb_common::que_mth_buf *get_queue() { return nullptr; }
+  lb_common::que_ccw_buf *get_queue() { return nullptr; }
 
   link_engine_outop *get_out_op() { return nullptr; }
 

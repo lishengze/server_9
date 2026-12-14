@@ -12,6 +12,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <new>
+
 namespace lb_common
 {
 
@@ -28,7 +30,9 @@ namespace lb_common
       char *pbuf;
       int32 tlen = sizeof(log_que_head) + msglen;
       int64 tqpos = pq->write_get_mth(pbuf, tlen);
-      if (unlikely(tqpos == 0))
+      // <=0 一并拦：0=队列已满；<0=参数错误（队列写系接口对非法长度
+      // 返回负错误码）——负值穿透会让未赋值的 pbuf 被当输出用
+      if (unlikely(tqpos <= 0))
       {
         atomic_fetch_add64(&drop_count, 1);
         return;
@@ -67,8 +71,8 @@ namespace lb_common
     if (linenum >= LOG_FILE_LINE_MAXNUM)
     {
       FILE *tfp = NULL;
-      char tmpfile[LBLOG_FILE_PATH_LEN] = {0};
-      snprintf(tmpfile, LBLOG_FILE_PATH_LEN - 1, "%s_%d_%d.log", pathname, date, fileno);
+      char tmpfile[LBLOG_TMPNAME_LEN] = {0};
+      snprintf(tmpfile, LBLOG_TMPNAME_LEN - 1, "%s_%d_%d.log", pathname, date, fileno);
       tfp = fopen(tmpfile, "w+");
       if (NULL != tfp)
       {
@@ -357,11 +361,11 @@ namespace lb_common
     // 与 open_log 一致：找新日期下第一个不存在的索引，避免无条件 fopen("<newdate>_0","w+")
     // 截断已存在的文件（重启跨日 / 重复 change_date 会丢数据）。
     int32 i = 0;
-    char tmpfile[LBLOG_FILE_PATH_LEN] = {0};
+    char tmpfile[LBLOG_TMPNAME_LEN] = {0};
     while (1)
     {
       memset(tmpfile, 0, sizeof(tmpfile));
-      snprintf(tmpfile, LBLOG_FILE_PATH_LEN - 1, "%s_%d_%d.log", pathname, newdate, i);
+      snprintf(tmpfile, LBLOG_TMPNAME_LEN - 1, "%s_%d_%d.log", pathname, newdate, i);
       if (comm_utils::exist_file(tmpfile) == 0)
         break;
       i++;
@@ -386,7 +390,7 @@ namespace lb_common
   }
 
   int32 lb_log::open_log(const char *path, const char *prename, int32 loglevel, int32 curdate, int32 quesize,
-                         int32 cpuid, int32 in_flush_interval)
+                         int32 bind_cpu, int32 in_flush_interval)
   {
     char tmppath[LBLOG_FILE_PATH_LEN];
     memset(tmppath, 0, sizeof(tmppath));
@@ -395,8 +399,8 @@ namespace lb_common
     flush_interval = in_flush_interval;
 
     // 改为只有 < 0 才表示不绑定。
-    if (cpuid < 0)
-      cpuid = -1;
+    if (bind_cpu < 0)
+      bind_cpu = -1;
 
     date = curdate;
     if (loglevel < 4)
@@ -423,26 +427,39 @@ namespace lb_common
       }
     }
     memset(pathname, 0, sizeof(pathname));
-    snprintf(pathname, sizeof(pathname) - 1, "%s%s", tmppath, prename);
+    // 拼基础路径（目录+前缀）：超长报参数错——截短会悄悄改变日志去向。
+    // 定长 memcpy 拼接（连 '\0'），不用 snprintf（两段入参 GCC 视为无界，
+    // 必报截断警告且真截断时无声）
+    {
+      int64 td = (int64)std::strlen(tmppath);
+      int64 tp = (int64)(NULL != prename ? std::strlen(prename) : 0);
+      if (td + tp >= (int64)sizeof(pathname) - 1)
+        return LBERR_ARGV_WRONG;
+      std::memcpy(pathname, tmppath, (size_t)td);
+      if (tp > 0)
+        std::memcpy(pathname + td, prename, (size_t)tp);
+      pathname[td + tp] = '\0';
+    }
 
     if ((ret = comm_utils::make_path(tmppath)) < 0)
       return ret;
 
     int32 i = 0;
+    char tname[LBLOG_TMPNAME_LEN] = {0};
     while (1)
     {
-      memset(tmppath, 0, sizeof(tmppath));
-      snprintf(tmppath, LBLOG_FILE_PATH_LEN - 1, "%s_%d_%d.log", pathname, date, i);
-      if (comm_utils::exist_file(tmppath) == 0)
+      memset(tname, 0, sizeof(tname));
+      snprintf(tname, LBLOG_TMPNAME_LEN - 1, "%s_%d_%d.log", pathname, date, i);
+      if (comm_utils::exist_file(tname) == 0)
         break;
       i++;
     }
 
     fileno = i;
     linenum = 0;
-    memset(tmppath, 0, sizeof(tmppath));
-    snprintf(tmppath, LBLOG_FILE_PATH_LEN - 1, "%s_%d_%d.log", pathname, date, fileno);
-    FILE *tfp = fopen(tmppath, "w+");
+    memset(tname, 0, sizeof(tname));
+    snprintf(tname, LBLOG_TMPNAME_LEN - 1, "%s_%d_%d.log", pathname, date, fileno);
+    FILE *tfp = fopen(tname, "w+");
     if (NULL == tfp)
     {
       return LBERR_OBJ_OPEN_FAIL;
@@ -459,19 +476,22 @@ namespace lb_common
     if (quesize < (1 << 25))
       quesize = (1 << 25);
 
-    void *tpm = comm_utils::aligned_malloc(sizeof(que_mth_buf), CACHE_ALIGN_SIZE);
+    void *tpm = comm_utils::aligned_malloc(sizeof(que_ccw_buf), CACHE_ALIGN_SIZE);
     if (NULL == tpm)
     {
       destroy();
       return LBERR_MEM_ALLOC_FAIL;
     }
-    pq = reinterpret_cast<que_mth_buf *>(tpm);
+    // placement new 跑构造：类有构造复位（head/mask/pbuf 归零），裸内存
+    // 直接 reinterpret_cast 使用会让 init 的"已绑定静默返回 0"闸门读到
+    // 垃圾值误判（旧代码靠零页运气）
+    pq = new (tpm) que_ccw_buf();
     if ((ret = pq->init(quesize, 8)) < 0)
     {
       destroy();
       return ret;
     }
-    if ((ret = init_th(10000, cpuid, 500)) < 0)
+    if ((ret = init_th(10000, bind_cpu, 500)) < 0)
     {
       destroy();
       return ret;
@@ -488,9 +508,11 @@ namespace lb_common
     if (NULL != pq)
     {
       join();
-      // P2-08: 旧版直接 aligned_free(pq) 不调 pq->close()，但 que_mth_buf 是
-      // C++ 类，内含 pthread mutex（原子锁）和 atomic_load 等需要析构的资源。
-      // aligned_free 是 plain free，不会运行析构函数 → 锁资源泄漏。
+      // P2-08: 旧版直接 aligned_free(pq) 不调 pq->close()——队列 init 在
+      // 内部申请 [队列头|环形缓冲] 整块内存（open_log 下限即 32MB），只有
+      // close() 释放它；aligned_free 只释放 24 字节操作类对象本身，跳过
+      // close() 等于整块缓冲泄漏（队列类无 pthread 资源，别信旧注释的
+      // "锁泄漏"说法）
       pq->close();
       comm_utils::aligned_free(reinterpret_cast<void *>(pq));
       pq = NULL;

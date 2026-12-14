@@ -1,6 +1,7 @@
 #include "comm_sock.h"
 #include "comm_errno.h"
 #include <arpa/inet.h>
+#include <sched.h>
 #include <cstring>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -37,6 +38,7 @@ namespace lb_common
   }
   int32 sock_utils::send_udp_fc(sock_fd fd, struct sockaddr_in &rem_net, char *buf, int32 len)
   {
+    int32 i = 0;
     int32 ret;
     do
     {
@@ -44,9 +46,18 @@ namespace lb_common
       // sendto 对 UDP 返回 0 虽罕见但合法（如 len=0），应当作成功返回。
       if (unlikely(ret < 0))
       {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
-          CPU_PAUSE();
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
+          continue;
+        }
+        else if (errno == EINTR)
+        {
           continue;
         }
         else
@@ -87,14 +98,24 @@ namespace lb_common
     remoteaddr.sin_addr.s_addr = inet_addr(premote->ip);
     remoteaddr.sin_port = htons(premote->port);
     int32 ret;
+    int32 i = 0;
     do
     {
       ret = sendto(fd, buf, len, 0, (struct sockaddr *)&(remoteaddr), sizeof(sockaddr_in));
       if (unlikely(ret < 0))
       {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
-          CPU_PAUSE();
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
+          continue;
+        }
+        else if (errno == EINTR)
+        {
           continue;
         }
         else
@@ -127,15 +148,25 @@ namespace lb_common
   }
   int32 sock_utils::recv_udp_fc(sock_fd fd, char *buf, int32 len)
   {
+    int32 i = 0;
     int ret;
     do
     {
       ret = recvfrom(fd, buf, len, 0, NULL, NULL);
       if (unlikely(ret < 0))
       {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
-          CPU_PAUSE();
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
+          continue;
+        }
+        else if (errno == EINTR)
+        {
           continue;
         }
         else
@@ -146,7 +177,7 @@ namespace lb_common
   }
   int32 sock_utils::send_tcp(sock_fd fd, char *buf, int32 len)
   {
-    int32 trytimes = 100;
+    int32 i = 0;
     int32 ret = 0;
     int32 wlen = 0;
     do
@@ -177,7 +208,12 @@ namespace lb_common
           {
             return 0;
           }
-          trytimes--;
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
           continue;
         }
         else if (errno == EINTR)
@@ -186,12 +222,12 @@ namespace lb_common
         }
         return LBERR_OBJ_WRITE_FAIL;
       }
-    } while (trytimes > 0);
+    } while (1);
     return LBERR_OBJ_IS_FULL;
   }
   int32 sock_utils::send_tcp_fc(sock_fd fd, char *buf, int32 len)
   {
-    int32 trytimes = 100;
+    int32 i = 0;
     int32 ret = 0;
     int32 wlen = 0;
     do
@@ -214,15 +250,23 @@ namespace lb_common
       }
       else
       {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
-          CPU_PAUSE();
-          trytimes--;
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
+          continue;
+        }
+        else if (errno == EINTR)
+        {
           continue;
         }
         return LBERR_OBJ_WRITE_FAIL;
       }
-    } while (trytimes > 0);
+    } while (1);
     return LBERR_OBJ_IS_FULL;
   }
   int32 sock_utils::recv_tcp(sock_fd fd, char *buf, int32 len)
@@ -263,6 +307,7 @@ namespace lb_common
   }
   int32 sock_utils::recv_tcp_fc(sock_fd fd, char *buf, int32 len)
   {
+    int32 i = 0;
     int32 result;
     int32 rlen = 0;
     do
@@ -283,9 +328,18 @@ namespace lb_common
       }
       else
       {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
-          CPU_PAUSE();
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
+          continue;
+        }
+        else if (errno == EINTR)
+        {
           continue;
         }
         return LBERR_OBJ_READ_FAIL;
@@ -881,7 +935,9 @@ namespace lb_common
           freeifaddrs(ifaddr);
           return LBERR_OBJ_NUM_LIMIT;
         }
-        std::strncpy(o_name, ifa->ifa_name, tlen);
+        // 定长拷 tlen+1（连 '\0'）：strncpy 按源长为界时不写 '\0'，输出串
+        // 收不收尾全看调用方缓冲区旧值；上面已保证 tlen < namelen 装得下
+        std::memcpy(o_name, ifa->ifa_name, (size_t)tlen + 1);
         ret = 0;
         break;
       }

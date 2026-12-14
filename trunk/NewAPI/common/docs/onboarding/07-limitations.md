@@ -2,7 +2,7 @@
 purpose: LIMITATIONS
 audience: AI agents and humans
 source-of-truth: yes (comprehensive list of what's NOT supported)
-last-reviewed: 2026-08-31
+last-reviewed: 2026-11-30
 ---
 
 # Limitations：lbcommon 不支持什么
@@ -34,16 +34,15 @@ last-reviewed: 2026-08-31
 | WebSocket | 不内置 | 业务层实现 |
 | 多播/广播 TCP | 不适用 | TCP 是单播；多播用 UDP |
 
+### 1.3 UDP 广播
+
+> **不支持**：`udp_ch`/`aio_udp` 注释与历史文档曾称支持广播，实际库内**无任何 `SO_BROADCAST` 设置**（全库 grep 为零）。Linux 向广播地址 `sendto` 无该选项返回 `EACCES` → `LBERR_OBJ_WRITE_FAIL`。
+
+**如果业务需要广播**：业务层自行 `setsockopt(SO_BROADCAST)`（绕过 `sock_utils`）或改用组播。
+
 ## 2. 异常
 
-> **不支持**：lbcommon **不使用 C++ 异常**（`throw`/`catch`）。所有错误走错误码（`LBERR_*` 负值）。
-
-**强制**：业务代码：
-- 不要 `throw` 异常（lbcommon 接口不捕获，会直接 `terminate()`）
-- 所有 lbcommon API 调用**必须**判返回值 `< 0`
-- 业务内部错误码体系建议与 lberr 风格一致（负值 + 字符串消息）
-
-如果业务内部使用异常：**用 try/catch 围栏在 lbcommon 调用边界**，转换为业务内部错误码。
+库的常规接口用返回值报告失败；部分队列和申请接口用 0 表示满或空，具体按各接口约定检查。业务回调及持锁的更新函数应在返回前处理自身异常，避免异常越过库的锁或线程入口。
 
 详见 [00-AI-QUICKSTART §4](./00-AI-QUICKSTART.md#4-契约三元式速查)。
 
@@ -82,58 +81,50 @@ last-reviewed: 2026-08-31
 
 ### 4.1 仅单进程写
 
-> **强制约束**：`shm_block_pool` 与 `que_proc_buf` / `que_spw_fixed` **仅支持单进程写**。
+> **强制约束**：`shm_block_pool` 与 `que_ccw_buf` / `que_ccw_fixed` **仅支持单进程写**。
 
-**写进程 = 创建者**（`create_mem=1`, `is_create=1`）。
+**写进程**（池 `is_writer=true`；队列挂接 `proc_flag=1`，读进程传 2）。
 
 **读进程**：
-- 只能 `init(create_mem=0)` + `addr2area` / `addr2block` / `addr2data` **只读**寻址
-- 不可调 `get/take/back/release`（编译期不报错，运行期破坏共享内存链表）
+- 只能 `init(is_writer=false)` + `addr2page` / `addr2smblock` **只读**寻址
+- 池的申请归还接口仅写端可用，读端调用返回状态错误
 
-详见 [内存池.md §5.4](../使用范式/内存池.md#54-读进程操作边界重要)。
+详见 [内存池.md §4.4](../使用范式/内存池.md#44-读进程操作边界重要)。
 
 ### 4.2 ABI 约束
 
 > **强制约束**：跨进程通信时，**所有进程必须用同一份 lbcommon 头文件**编译。
 
-`shm_data_addr` 字段顺序是 ABI 敏感的（`area_id → data_id → block_id`）。不同版本 lbcommon 混用会跨进程寻址错乱。
+`shm_data_addr` 字段顺序是 ABI 敏感的（`block_id(int16) → data_id(int8) → area_id(int8) → page_id(int32)`）。不同版本 lbcommon 混用会跨进程寻址错乱。
 
-详见 [内存池.md §5.3](../使用范式/内存池.md#53-三级寻址-shm_data_addr)。
+详见 [内存池.md §4.3](../使用范式/内存池.md#43-四级寻址-shm_data_addr)。
 
 ### 4.3 崩溃恢复语义
 
 | 队列 | 崩溃恢复 |
 |------|----------|
-| `que_proc_buf` | **丢数据**（崩溃块标记 `op_pid=PROC_BUF_PID_INVALID(-11)` 并跳过）|
-| `que_spw_fixed` | 无崩溃检测（崩溃由外部保证）|
+| `que_ccw_buf` | **丢数据**（写进程重启收拾写侧：卡住的提交链段已填未发布，数据作废跳过）|
+| `que_ccw_fixed` | 写端以继续模式重挂时清理未完成的写占位并保留已提交项|
 
-**业务必须容忍** `que_proc_buf` 崩溃恢复的少量数据丢失。
+**业务必须容忍** `que_ccw_buf` 崩溃恢复的少量数据丢失。
 
 ### 4.4 SHM 名长度
 
-`shm_name` 大小假设类总大小 256 字节，依赖 vector/cmutex 实际大小。**跨平台可能编译失败**（详见 [内存池.md §9.10](../使用范式/内存池.md#9-避坑)）。
+池保存名称前缀的数组是 `char shm_name[232]`。前缀最多 231 字节，各区域名由前缀加上 `_area_<编号>` 组成。
 
 ## 5. 编译与平台
 
 ### 5.1 C++ 标准
 
-> **必须**：C++17。
+项目的 CMake 配置使用 C++11；业务程序可选择更高标准。
 
-lbcommon 用到 inline variable、structured binding、`std::atomic` 部分特性。
+### 5.2 目标 CPU
 
-### 5.2 `-march` 对齐
-
-> **必须**：业务项目与 lbcommon 用相同 `-march`（推荐 `-march=native`）。
-
-lbcommon 内联 SIMD 函数（`_mm_*`）按特定指令集生成。不同 `-march` 编译会导致 illegal instruction 或 UB。
-
-详见 [02-integration-guide §5](./02-integration-guide.md#5-编译选项对齐)。
+库以 x86-64 为目标并启用 POPCNT。编译参数见 [接入指南 §5](./02-integration-guide.md#5-编译选项对齐)。
 
 ### 5.3 优化级别
 
-> **必须**：`Release` 必须 `-O2` 或 `-O3`。
-
-`atomic_*` 内置函数在 `-O0` 下未优化，会大幅降低并发性能。
+Debug 使用 `-O0`，Release 使用 `-O3`。
 
 ### 5.4 编译器
 
@@ -145,21 +136,20 @@ lbcommon 内联 SIMD 函数（`_mm_*`）按特定指令集生成。不同 `-marc
 
 ## 6. 架构限制
 
-### 6.1 没有 `main()` / 没有 demo
+### 6.1 库本体无 `main()` / 无业务 demo
 
-> **不适用**：本仓库不是独立可运行工程——没有 `main()`、没有单元测试、没有官方 demo。
-
-所有源文件最终被业务项目链接。**业务代码自己写 `main()`**。
+> **不适用**：库本体不是独立可运行工程——无 `main()`、无业务 demo。所有源文件最终被业务项目链接。**业务代码自己写 `main()`**。
+> `test/` 是库自身的回归测试套件，常规用例通过 `test/Makefile` 构建，另有专项用例。
 
 ### 6.2 没有 CHANGELOG
 
 > **不适用**：当前未明确版本化策略。每次 commit 是独立的。
 
-如需变更追踪：依赖 git log + `.repo_memory/`（AI cold-start）。
+如需变更追踪：依赖 git log（commit message 即变更记录）。
 
 ### 6.3 没有 API 自动生成文档（Doxygen 等）
 
-> **不适用**：当前 47 个 header-only / inline 头文件规模，Doxygen 收益不明确。
+> **不适用**：仓库提供头文件注释和本目录手册。
 
 业务代码读 API 直接读 `../common/include/*.h`。
 
@@ -177,12 +167,7 @@ lbcommon 内联 SIMD 函数（`_mm_*`）按特定指令集生成。不同 `-marc
 
 | Bug 编号 | 描述 | 业务规避 |
 |---------|------|----------|
-| Bug-PO-7 | `dync_pool::take` 失败时 `free_num` 下溢（已修）| 用 `get_used()` 判断不用 `free_num` |
-| Bug-PO-57 | `shmem_block_c1h` 重复 back 链表成环（已修）| 不手动改 flag |
-| Bug-PO-58 | `dync_pool::take` 失败时 `o_block` 未设 NULL（已修）| 必查返回值 |
-| §3 §无修复 | `dync_pool` 持有线程崩溃后状态不一致 → 永久阻塞 | 业务保证线程正常退出 |
-| §无编号 | `cmutex_proc` robust 仅在 `_POSIX_THREAD_ROBUST_MUTEXES` 定义时生效 | 锁初始化时检查返回值 |
-| §无编号 | `shmem_pool::shm_name` 256 字节依赖 vector/cmutex 实际大小 | 跨平台时关注 |
+| 动态数组搬迁 | 搬迁中进程退出时，登记账可能暂存新旧块；仅凭块大小无法判定已提交的块 | 按类别首次挂接时检查返回值，详见 [登记头的恢复说明](../../include/shmem_containers.h) |
 
 ## 8. 不在 lbcommon 范围
 
@@ -201,7 +186,7 @@ lbcommon 内联 SIMD 函数（`_mm_*`）按特定指令集生成。不同 `-marc
 
 | 项 | 替代 | 原因 |
 |----|------|------|
-| Solarflare TCPDirect | 当前**注释掉**（`CMakeLists.txt` L62-67）| 按需打开 |
+| Solarflare TCPDirect | 当前**注释掉**（见 `CMakeLists.txt` 的 TCPDirect 配置）| 按需打开 |
 | `simple_thread` 高并发场景 | `mthread` | `simple_thread` 仅适合单任务循环 |
 | `aio_recv_que` 做请求应答 | `aio_recv_buf` / `aio_recv_pool` | 共享队列无法关联响应 |
 | 多线程+`cmutex` 保护 `send_msg` | 事件投递 / 发送线程+队列 | EAGAIN 重试长持锁 |

@@ -1,5 +1,6 @@
 #include "tcp_ch.h"
 #include "comm_errno.h"
+#include <sched.h>
 #include <cstring>
 
 /**
@@ -15,10 +16,10 @@ namespace lb_common
 
   int32 tcp_ch::send_msg(char *pmsg, int32 len)
   {
-    int32 trytimes = 100;
+    int32 i = 0;
     int32 ret;
     int32 wlen = 0;
-    while (is_work() && trytimes > 0)
+    while (is_work())
     {
       ret = send(sysfd, pmsg + wlen, len - wlen, 0); // MSG_DONTWAIT);
       if (likely(ret == len - wlen))
@@ -42,7 +43,12 @@ namespace lb_common
         {
           if (wlen == 0)
             return 0;
-          trytimes--;
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
           continue;
         }
         else if (errno == EINTR)
@@ -58,10 +64,10 @@ namespace lb_common
 
   int32 tcp_ch::send_msg_fc(char *pmsg, int32 len)
   {
-    int32 trytimes = 100;
+    int32 i = 0;
     int32 ret = 0;
     int32 wlen = 0;
-    while (is_work() && trytimes > 0)
+    while (is_work())
     {
       ret = send(sysfd, pmsg + wlen, len - wlen, 0); // MSG_DONTWAIT);
       if (likely(ret == len - wlen))
@@ -80,10 +86,18 @@ namespace lb_common
       }
       else
       {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
-          trytimes--;
-          CPU_PAUSE();
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
+          continue;
+        }
+        else if (errno == EINTR)
+        {
           continue;
         }
         else
@@ -285,8 +299,9 @@ namespace lb_common
       {
         if (tinit_closed)
         {
-          // 对象已被业务 close_ch 触发 CLOSING，end_init(false) 路径已
-          // 在本分支后由状态机自动调用 deal_after_closed()。本函数直接返回。
+          // 对象已被业务 close_ch 触发 CLOSING，end_init(true) 因 CLOSING 直接置
+          // deal_tcp_to_close，此处补 deal_after_closed 不会重复回调。
+          deal_after_closed();
           return;
         }
         thctl.set_work();

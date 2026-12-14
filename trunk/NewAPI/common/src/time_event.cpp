@@ -227,7 +227,7 @@ namespace lb_common
       delete tpi;
       tpi = tnext;
     }
-    // 调用 clear() 时第二次沿悬空指针遍历。
+    // 置空 first，防止再次调用 clear() 时走已释放链表（本函数自身是单趟遍历）。
     first = nullptr;
     mlock.unlock();
   }

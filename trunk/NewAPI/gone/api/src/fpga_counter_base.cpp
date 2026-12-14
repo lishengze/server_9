@@ -10,12 +10,12 @@
 #include "api_event_msg.h"
 #include "g1msghead.h"
 #include "g1trademsg.h"
-#include "hash_map_mth.h"
+#include "hashmap_alloc.h"
 #include "matomic.h"
 #include "mlog.h"
 #include "mutils.h"
 #include "order_trade_type.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 
 #include <cstring>
 
@@ -41,7 +41,8 @@ namespace lb_api
     log_ = log;                                  ///< 日志指针
 
     lb_common::lb_log_hand tlh(log_);
-    int32 ret = sec_map_.init(FPGA_MAX_SEC_NUM);
+    // init(初始容量=业务规模 FPGA_MAX_SEC_NUM)：装载过半自动翻倍, kv 块按需 new
+    int32 ret = sec_map_.init(FPGA_MAX_SEC_NUM, 2);
     if (ret < 0)
     {
       info_log(tlh) << "fpga_counter_base init sec map error, ret=" << ret << end_log;
@@ -56,8 +57,9 @@ namespace lb_api
   int32 fpga_counter_base::get_sec_index(const char security_id[INNER_SECURITY_ID_LEN], uint16_t &sec_index)
   {
     fpga_sec_key key(security_id);
-    // needlock=1: 引擎线程 insert_new/clear 与用户线程 find 并发, 无锁 find 有 UAF 风险 (hash_map_mth 契约)
-    int32 ret = sec_map_.find(sec_index, key, 1);
+    // find_mth(数据读锁): 引擎线程 insert_mth/clear 与用户线程 find 并发,
+    // 无锁 find 在扩容/归还内存时有踩已释放块风险 (hashmap_alloc 无锁读契约)
+    int32 ret = sec_map_.find(sec_index, key);
     if (unlikely(ret < 0))
     {
       lb_common::lb_log_hand tlh(log_);
@@ -145,8 +147,8 @@ namespace lb_api
     o_rtn.err_code = err_code;
 
     // ---- 流信息 ----
-    o_stream.counter = static_cast<counter_type>(ct);   ///< API 层拒绝 = 柜台回报流 (RUL-32)
-    o_stream.partno = cust.board_no;        ///< 板卡号
+    o_stream.counter = static_cast<counter_type>(ct); ///< API 层拒绝 = 柜台回报流 (RUL-32)
+    o_stream.partno = cust.board_no;                  ///< 板卡号
     o_stream.stream_seq = 0;
   }
 
@@ -173,20 +175,26 @@ namespace lb_api
     o_rtn.rej_api = 1; // 1 = api 层拒绝 (队列满 / 发送失败等场景)
 
     // ---- 流信息 ----
-    o_stream.counter = static_cast<counter_type>(ct);   ///< API 层拒绝 = 柜台回报流 (RUL-32)
-    o_stream.partno = cust.board_no;        ///< 板卡号
+    o_stream.counter = static_cast<counter_type>(ct); ///< API 层拒绝 = 柜台回报流 (RUL-32)
+    o_stream.partno = cust.board_no;                  ///< 板卡号
     o_stream.stream_seq = 0;
   }
 
   // ---- deal_order_rtn: 处理委托回报 (派发到 callback_manager) ----
   void fpga_counter_base::deal_order_rtn(const g1_msg_head *msg, const fpga_cust_info &cust, int32 ct)
   {
+    lb_common::lb_log_hand tlh(log_);
+    debug_log(tlh) << "recv fpga order rtn, board_no=" << cust.board_no
+                   << ",acc=" << cust.fund_account_id << "/" << cust.branch_id
+                   << ",cust=" << cust.cust_id
+                   << ",user_id=" << cust.user_id
+                   << ",where=deal_order_rtn:entry" << end_log;
+
     if (unlikely(msg->msg_len < sizeof(order_rtn)))
     {
       // 短于本版本已知最小长度: 协议不可兼容, 通知用户销毁 API (更长消息兼容, 忽略尾部新增字段)
-      lb_common::lb_log_hand tlh(log_);
       error_log(tlh) << "order rtn msg len too short, msg_len=" << msg->msg_len << ", need=" << sizeof(order_rtn)
-                     << end_log;
+                     << ",where=deal_order_rtn:len-short" << end_log;
       cb_mgr_->on_event(api_event_type::not_support_msg, LBAPI_ERR_MSG_LEN, "order rtn msg len too short");
       return;
     }
@@ -226,14 +234,25 @@ namespace lb_api
     out.order_qty = rtn->order_qty * 100; ///< g1 整型股 → API ×100 (RUL-35)
     out.client_seq_id = rtn->cust_req_no;
     out.rtn_type = rtn->rtn_type; ///< g1 承载 AgwExecType 字符值 (G1_RSP_TYPE_*)
-    out.err_code = rtn->err_code;
+    out.err_code = api_counter_err(rtn->err_code);
     out.order_sys_no = rtn->order_sys_no;
     out.frozen_amount = rtn->frozen_amount;
     out.fee = rtn->fee;
-    out.trade_qty = rtn->trade_qty * 100; ///< g1 整型股 → API ×100 (RUL-35)
+    out.trade_qty = rtn->trade_qty * 100;   ///< g1 整型股 → API ×100 (RUL-35)
     out.cancel_qty = rtn->cancel_qty * 100; ///< g1 整型股 → API ×100 (RUL-35)
     out.order_time = rtn->order_time;
     out.update_time = rtn->update_time;
+
+    if (out.err_code != 0)
+    {
+      error_log(tlh) << "fpga order rtn counter err,op=order_rtn,acc=" << out.fund_account_id.data()
+                     << "/" << out.branch_id.data() << ",cust=" << out.cust_id.data()
+                     << ",sec=" << out.security_id.data() << "/" << out.market_type
+                     << ",side=" << static_cast<int>(out.side) << ",px=" << out.order_price
+                     << ",qty=" << out.order_qty << ",cli_seq=" << out.client_seq_id
+                     << ",ctr_err=" << rtn->err_code << ",err=" << out.err_code
+                     << ",where=deal_order_rtn:report" << end_log;
+    }
 
     cb_mgr_->on_order_rtn(si_out, out);
   }
@@ -241,12 +260,18 @@ namespace lb_api
   // ---- deal_trade_rtn: 处理成交回报 ----
   void fpga_counter_base::deal_trade_rtn(const g1_msg_head *msg, const fpga_cust_info &cust, int32 ct)
   {
+    lb_common::lb_log_hand tlh(log_);
+    debug_log(tlh) << "recv fpga trade rtn, board_no=" << cust.board_no
+                   << ",acc=" << cust.fund_account_id << "/" << cust.branch_id
+                   << ",cust=" << cust.cust_id
+                   << ",user_id=" << cust.user_id
+                   << ",where=deal_trade_rtn:entry" << end_log;
+
     if (unlikely(msg->msg_len < sizeof(trade_rtn)))
     {
       // 短于本版本已知最小长度: 协议不可兼容, 通知用户销毁 API (更长消息兼容, 忽略尾部新增字段)
-      lb_common::lb_log_hand tlh(log_);
       error_log(tlh) << "trade rtn msg len too short, msg_len=" << msg->msg_len << ", need=" << sizeof(trade_rtn)
-                     << end_log;
+                     << ",where=deal_trade_rtn:len-short" << end_log;
       cb_mgr_->on_event(api_event_type::not_support_msg, LBAPI_ERR_MSG_LEN, "trade rtn msg len too short");
       return;
     }
@@ -289,7 +314,7 @@ namespace lb_api
     out.order_sys_no = rtn->order_sys_no;
     out.frozen_amount = rtn->frozen_amount;
     out.fee = rtn->fee;
-    out.trade_qty = rtn->trade_qty * 100; ///< g1 整型股 → API ×100 (RUL-35)
+    out.trade_qty = rtn->trade_qty * 100;   ///< g1 整型股 → API ×100 (RUL-35)
     out.cancel_qty = rtn->cancel_qty * 100; ///< g1 整型股 → API ×100 (RUL-35)
     out.order_time = rtn->order_time;
     out.exec_time = rtn->exec_time;
@@ -304,12 +329,18 @@ namespace lb_api
 
   void fpga_counter_base::deal_cancel_rsp(const g1_msg_head *msg, const fpga_cust_info &cust, int32 ct)
   {
+    lb_common::lb_log_hand tlh(log_);
+    debug_log(tlh) << "recv fpga cancel rsp, board_no=" << cust.board_no
+                   << ",acc=" << cust.fund_account_id << "/" << cust.branch_id
+                   << ",cust=" << cust.cust_id
+                   << ",user_id=" << cust.user_id
+                   << ",where=deal_cancel_rsp:entry" << end_log;
+
     if (unlikely(msg->msg_len < sizeof(cancel_rsp)))
     {
       // 短于本版本已知最小长度: 协议不可兼容, 通知用户销毁 API (更长消息兼容, 忽略尾部新增字段)
-      lb_common::lb_log_hand tlh(log_);
       error_log(tlh) << "cancel rsp msg len too short, msg_len=" << msg->msg_len << ", need=" << sizeof(cancel_rsp)
-                     << end_log;
+                     << ",where=deal_cancel_rsp:len-short" << end_log;
       cb_mgr_->on_event(api_event_type::not_support_msg, LBAPI_ERR_MSG_LEN, "cancel rsp msg len too short");
       return;
     }
@@ -341,13 +372,22 @@ namespace lb_api
     out.market_type = market_type;
     out.order_sys_no = rtn->order_sys_no;
     out.client_seq_id = rtn->org_cust_req_no;
-    out.err_code = rtn->err_code;
+    out.err_code = api_counter_err(rtn->err_code);
     out.rej_api = 0;
+
+    if (out.err_code != 0)
+    {
+      error_log(tlh) << "fpga cancel rsp counter err,op=cancel_rsp,acc=" << out.fund_account_id.data()
+                     << "/" << out.branch_id.data() << ",cust=" << out.cust_id.data()
+                     << ",order_sys_no=" << out.order_sys_no << ",cli_seq=" << out.client_seq_id
+                     << ",ctr_err=" << rtn->err_code << ",err=" << out.err_code
+                     << ",where=deal_cancel_rsp:report" << end_log;
+    }
 
     cb_mgr_->on_cancel_rsp(si_out, out);
   }
 
-  int32 fpga_counter_base::delive_login_event(const acc_login_event_info &info, lb_common::que_mth_buf *que,
+  int32 fpga_counter_base::delive_login_event(const acc_login_event_info &info, lb_common::que_ccw_buf *que,
                                               link_engine_outop *link_op)
   {
     if (que == nullptr || link_op == nullptr)
@@ -464,11 +504,11 @@ namespace lb_api
     o_rtn.order_qty = body->order_qty * 100; ///< g1 整型股 → API ×100 (RUL-35)
     o_rtn.client_seq_id = body->cust_req_no;
     o_rtn.rtn_type = RSP_TYPE_REJECTED; ///< GW 拒单 ('8')
-    o_rtn.err_code = rej->err_code;
+    o_rtn.err_code = api_counter_err(rej->err_code);
 
     // ---- 流信息: GW 拒单非流式消息, stream_seq=0 ----
     o_stream.counter = static_cast<counter_type>(ct); ///< GW 拒绝(柜台拒绝) = 柜台回报流 (RUL-32)
-    o_stream.partno = cust.board_no;      ///< 板卡号
+    o_stream.partno = cust.board_no;                  ///< 板卡号
     o_stream.stream_seq = 0;
   }
 
@@ -490,12 +530,12 @@ namespace lb_api
     o_rsp.market_type = market_type;
     o_rsp.order_sys_no = body->order_sys_no;
     o_rsp.client_seq_id = body->org_cust_req_no;
-    o_rsp.err_code = rej->err_code;
+    o_rsp.err_code = api_counter_err(rej->err_code);
     o_rsp.rej_api = 0; ///< GW 拒绝, 非 API 层拒绝
 
     // ---- 流信息 ----
     o_stream.counter = static_cast<counter_type>(ct); ///< GW 拒绝(柜台拒绝) = 柜台回报流 (RUL-32)
-    o_stream.partno = cust.board_no;      ///< 板卡号
+    o_stream.partno = cust.board_no;                  ///< 板卡号
     o_stream.stream_seq = 0;
   }
 
@@ -595,12 +635,33 @@ namespace lb_api
 
       secs_[sec.sec_index] = sec;
 
-      // 更新 sec_map_ (插入或更新: 断线重连后重新获取证券信息允许多次, REQ 4.5-2/4,
-      // 已存在的键就地更新 sec_index, 避免柜台重推/索引变化时留下过期映射)
+      // 不允许证券代码与索引关系变动
       fpga_sec_key key(sec.security_id);
-      if (sec_map_.update(sec.sec_index, key) != 0)
+      uint16 tsec_index = 0;
+      int32 ret = sec_map_.find(tsec_index, key);
+      if (ret == 0 && tsec_index != sec.sec_index)
       {
-        sec_map_.insert_new(sec.sec_index, key);
+        error_log(tlh) << "sec_info_ans sec index changed, sec_code="
+                       << sec.security_id << ", sec_index=" << sec.sec_index
+                       << ", old_index=" << tsec_index << end_log;
+        sec_state_ = 0;
+        cb_mgr_->on_event(api_event_type::get_sec_info, LBAPI_ERR_UNSUPPORTED_OP, "sec index changed");
+
+        return LBAPI_ERR_UNSUPPORTED_OP;
+      }
+      if (ret < 0)
+      {
+        ret = sec_map_.insert_mth(key, sec.sec_index);
+        if (ret < 0)
+        {
+          error_log(tlh) << "sec_info_ans insert sec index map error, sec_code="
+                         << sec.security_id << ", sec_index=" << sec.sec_index
+                         << ", ret=" << ret << end_log;
+          sec_state_ = 0;
+          cb_mgr_->on_event(api_event_type::get_sec_info, LBAPI_ERR_INSERT_MAP, "insert sec index map error");
+
+          return LBAPI_ERR_INSERT_MAP;
+        }
       }
 
       info++;
@@ -704,7 +765,7 @@ namespace lb_api
                                            std::min<int32>(sizeof(o_ans.branch_id), sizeof(msg.branch_id)));
 
     o_ans.market_type = market_type;
-    o_ans.err_code = msg.err_code;
+    o_ans.err_code = api_counter_err(msg.err_code);
     // err_msg: G1_ERRMSG_LEN=64 -> LoginAns.err_msg=124, 截断到协议侧长度 (含 \0)
     if (msg.err_msg[0] != '\0')
     {

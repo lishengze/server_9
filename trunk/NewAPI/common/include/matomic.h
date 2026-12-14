@@ -33,9 +33,9 @@ namespace lb_common {
 /**
  * @brief 读内存屏障（Acquire屏障）
  *
- * 特性：
- * - 屏障前的读操作不会越过屏障，保证读操作的可见性
- * - 屏障后的操作（读/写）可能被CPU重排到屏障前（但读操作本身不跨屏障）
+ * 特性（acquire 语义）：
+ * - 屏障**后**的操作（读/写）不会越过屏障到屏障之前
+ * - 屏障**前**的读操作可能被 CPU 重排到屏障之后
  * - 适用场景：消费者读取共享数据前（如读取队列数据、标志位）
  *
  * @note 确保在屏障之后的操作能看到屏障之前的所有写操作
@@ -69,7 +69,7 @@ namespace lb_common {
  * @brief 强顺序内存屏障（Seq_Cst屏障）
  *
  * 特性：
- * - 最强的内存屏障，锁CPU缓存行/内存总线，触发缓存一致性同步
+ * - 最强的内存屏障（全序）：不锁总线，仅禁止两侧重排并同步可见性
  * - 保证所有线程看到的内存操作顺序完全一致
  *
  * @note 性能开销最大，仅在需要严格顺序保证时使用
@@ -211,7 +211,7 @@ static inline int16 atomic_exchange16(int16 *ptr, int16 val) { return __atomic_e
 // 原子CAS（比较并交换）
 //
 // 原因：本库的 CAS 在两类场景中使用：
-//   1) "发布数据 + 推进位置" 模式（如 que_mth_buf 的 wrpos）— 需要 RELEASE 让之前的数据写可见
+//   1) "发布数据 + 推进位置" 模式（如 que_seq_buf 的 wrpos）— 需要 RELEASE 让之前的数据写可见
 //   2) "锁获取"模式（如 mlock/state_machine）— 需要 ACQUIRE 看到前持有者的写
 // ACQ_REL 同时覆盖两种语义，是唯一安全的统一选择。
 // 失败路径用 ACQUIRE 读回最新值即可（无需 RELEASE，因为我们没写入）。
@@ -223,9 +223,9 @@ static inline int16 atomic_exchange16(int16 *ptr, int16 val) { return __atomic_e
  * 如果 *ptr 等于 *io_expect，则将 *ptr 设置为 dst_val
  *
  * @param[in,out] ptr 指向待比较交换的内存地址
- * @param[in,out] io_expect 期望值指针，如果成功则更新为实际值
+ * @param[in,out] io_expect 期望值指针——**失败时**把 ptr 实际值写回 *io_expect（GCC __atomic 语义；成功时不变）
  * @param[in] dst_val 要设置的新值
- * @return true=交换成功，false=交换失败（值不匹配或弱 CAS 虚假失败）
+ * @return true=交换成功，false=交换失败（值不匹配——强 CAS 无虚假失败）
  *
  * @note 强 CAS 不会发生"虚假失败"（即使值匹配），但仍可能因值不匹配返回 false
  * @note **必须包在循环中使用**（do { ... } while (!cas(...))）

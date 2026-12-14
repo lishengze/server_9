@@ -52,7 +52,7 @@ namespace lb_common
     /**
      * @brief 构造函数
      *
-     * 初始为断线状态，无重连限制
+     * 初始为从未连接（check_reconnect 走首连路径），无重连限制，未记录断线时间
      */
     reconnect_ctl()
         : m_disconnect_time(0), m_reconnect_count(0), m_max_reconnect(0), m_happen_connected(0) {}
@@ -76,8 +76,7 @@ namespace lb_common
     /**
      * @brief 设置为已连接状态
      *
-     * 连接成功时调用，清除重连计数。
-     * 仅在断线状态下生效。
+     * 连接成功时调用。无条件置 m_happen_connected=1 并清零重连计数。
      */
     void set_connected()
     {
@@ -88,9 +87,8 @@ namespace lb_common
     /**
      * @brief 设置为断线状态
      *
-     * 连接断开时调用，记录断线时间。
-     * 幂等：若已处于断线状态则不重置断线时间（避免反复推迟重连间隔）。
-     * 允许 CONNECTED/NEED_CONNECT → DISCONNECTED 转移。
+     * 连接断开时调用。无条件记录断线时间为当前时刻
+     * （本类无"当前是否断线"状态字段，重复调用会刷新断线时间）。
      */
     void set_disconnected()
     {
@@ -124,7 +122,6 @@ namespace lb_common
       // 首次连接门：从未成功连接过（set_connected 未被调过）则重连
       if (atomic_load16(&m_happen_connected) == 0)
       {
-        atomic_fetch_add32(&m_reconnect_count, 1);
         return true;
       }
 
@@ -158,7 +155,7 @@ namespace lb_common
      * @brief 获取最大重连次数
      * @return 最大重连次数，0=无限重连
      */
-    uint16 get_max_reconnect() const { return (uint16)atomic_load16(&m_max_reconnect); }
+    int16 get_max_reconnect() const { return atomic_load16(&m_max_reconnect); }
 
     /**
      * @brief 获取断线时间
@@ -180,10 +177,10 @@ namespace lb_common
     void reset_reconnect_count() { atomic_store32(&m_reconnect_count, 0); }
 
   private:
-    int64 m_disconnect_time;  ///< 断线时间（秒；跨线程原子访问。check_reconnect返回true时重置为当前时刻）
+    int64 m_disconnect_time;  ///< 断线时间（秒；跨线程原子访问。仅"曾连接过"路径的 check_reconnect 返回 true 时重置为当前时刻）
     int32 m_reconnect_count;  ///< 当前重连次数（跨线程原子访问）
     int16 m_max_reconnect;    ///< 最大重连次数，0=无限（跨线程原子访问）
-    int16 m_happen_connected; ///< 链接成功过（跨线程原子访问）
+    int16 m_happen_connected; ///< 链接成功过（写侧原子；have_connected() 为裸读，适合停止后查询）
   };
 
 } // namespace lb_common

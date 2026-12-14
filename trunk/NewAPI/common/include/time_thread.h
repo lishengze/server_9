@@ -64,7 +64,7 @@ private:
    *
    * 创建并配置定时器文件描述符，添加到epoll中
    *
-   * @return int32 1表示成功，负数表示失败
+   * @return int32 0表示成功，负数表示失败
    */
   int32 init_timer();
 
@@ -122,7 +122,7 @@ public:
    *
    * 创建并启动定时器处理线程
    *
-   * @return int32 0表示成功，-1表示失败
+   * @return int32 0表示成功，负数表示错误码（如 LBERR_OBJ_STATE_LIMIT/LBERR_OBJ_OPEN_FAIL）
    */
   int32 run();
 

@@ -56,6 +56,7 @@ namespace lb_api
     int32 logout(const LogoutReq &req) override;
     int32 order_insert(const OrderReq &req) override;
     int32 order_cancel(const CancelReq &req) override;
+    int32 fund_transfer(const BTFundTransferReq &req) override;
     int32 order_query(const OrderQueryReq &req) override;
     int32 order_batch_query(const OrderBatchQueryReq &req) override;
     int32 trade_query(const TradeQueryReq &req) override;

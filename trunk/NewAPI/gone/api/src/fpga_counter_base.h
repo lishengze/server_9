@@ -27,7 +27,8 @@
 #include "callback_manager.h"
 #include "comm_sys.h"
 #include "matomic.h"
-#include "hash_map_mth.h"
+#include "hashmap_alloc.h"
+#include "hashmap_fixed.h"
 #include "mlog.h"
 #include "order_trade_type.h"
 
@@ -95,11 +96,6 @@ namespace lb_api
     {
       std::memset(security_id, 0, sizeof(security_id));
     }
-    /// 拷贝构造 (按 64-bit 块复制, 避免逐字节)
-    fpga_sec_key(const fpga_sec_key &src)
-    {
-      *reinterpret_cast<uint64_t *>(security_id) = *reinterpret_cast<const uint64_t *>(src.security_id);
-    }
     /// 字符串构造
     fpga_sec_key(const char *id)
     {
@@ -115,19 +111,11 @@ namespace lb_api
         i++;
       }
     }
-    /// 拷贝赋值
-    fpga_sec_key &operator=(const fpga_sec_key &src)
-    {
-      *reinterpret_cast<uint64_t *>(security_id) = *reinterpret_cast<const uint64_t *>(src.security_id);
-      return *this;
-    }
     /// 相等比较 (按 64-bit 块)
     bool operator==(const fpga_sec_key &src) const
     {
       return *reinterpret_cast<const uint64_t *>(security_id) == *reinterpret_cast<const uint64_t *>(src.security_id);
     }
-    /// 析构
-    ~fpga_sec_key() {}
   };
 
   /// FPGA 证券代码 hash 函数 (按前 8 字节做 64-bit 哈希)
@@ -186,7 +174,7 @@ namespace lb_api
         return LBAPI_ERR_UNSUPPORTED_TYPE;
       }
       // API 数量×100，FPGA 报文为整股；拒绝不能精确转换的数量。
-      if ( req.order_qty % 100 != 0)
+      if (req.order_qty % 100 != 0)
       {
         return LBAPI_ERR_INVALID_PARAM;
       }
@@ -216,7 +204,7 @@ namespace lb_api
 
     /// 将已构造好的登录事件投递到 GW 队列 (delive_cust_login 的底层实现,
     /// 亦用于"未成功登录过"的未决登录请求在 GW 重连后的原样重投)
-    int32 delive_login_event(const acc_login_event_info &info, lb_common::que_mth_buf *que,
+    int32 delive_login_event(const acc_login_event_info &info, lb_common::que_ccw_buf *que,
                              link_engine_outop *link_op);
 
     /// 处理网关路由拒绝 (G1_MSG_GW_REJ)
@@ -256,11 +244,11 @@ namespace lb_api
     char agw_session_[INNER_SESSION_LEN]; ///< agw 会话号 (首登时从登录事件缓存, GW 重连重登时复用, 与 counter98 路径同源)
 
     // ---- 证券代码映射 ----
-    lb_common::hash_map_mth<1020, fpga_sec_key, uint16_t, fpga_sec_hash> sec_map_; ///< 证券代码 -> sec_index
-    std::vector<fpga_sec_info> secs_;                                              ///< 证券信息数组 (按 sec_index 索引)
-    callback_manager *cb_mgr_ = nullptr;                                           ///< 回调管理器
-    int64 session_seq_ = 0;                                                        ///< 会话消息序号 (原子访问)
-    lb_common::lb_log *log_ = nullptr;                                             ///< 日志指针
+    lb_common::hashmap_fixed<fpga_sec_key, uint16_t, fpga_sec_hash> sec_map_; ///< 证券代码 -> sec_index
+    std::vector<fpga_sec_info> secs_;                                         ///< 证券信息数组 (按 sec_index 索引)
+    callback_manager *cb_mgr_ = nullptr;                                      ///< 回调管理器
+    int64 session_seq_ = 0;                                                   ///< 会话消息序号 (原子访问)
+    lb_common::lb_log *log_ = nullptr;                                        ///< 日志指针
   };
 
 } // namespace lb_api

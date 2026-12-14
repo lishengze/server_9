@@ -2,7 +2,7 @@
 purpose: DECISION-TREES
 audience: AI agents selecting the right lbcommon component for a business need
 source-of-truth: yes (single-page index; deep rationale in 使用范式/*.md)
-last-reviewed: 2026-08-31
+last-reviewed: 2026-11-30
 ---
 
 # Decision Trees：按业务意图选组件
@@ -15,28 +15,26 @@ last-reviewed: 2026-08-31
 **问题**：跨进程？并发度？数据形态？
 
 ```
-跨进程？
-├─ 否（单进程）
-│   ├─ 写/读各 1 线程？
-│   │   ├─ 变长 → que_swr_buf
-│   │   └─ 定长 → que_swr_fixed<T>
-│   └─ 多线程并发
-│       ├─ 变长 → que_mth_buf
-│       └─ 定长 → que_mth_fixed<T>
-└─ 是（共享内存）
-    ├─ 变长 + 多写多读 + 需崩溃恢复 → que_proc_buf
-    └─ 定长 + 单进程写 + 多进程读 → que_spw_fixed<T>
+多进程读（共享内存）？
+├─ 否（单进程内读写，线程数不限——单线程用无后缀接口、多线程用 _mth）
+│   ├─ 变长 → que_seq_buf
+│   └─ 定长 → que_seq_fixed<T>
+└─ 是（单进程多线程写 + 多进程读；写侧限单进程）
+    ├─ 变长 → que_ccw_buf（16B 头免读者自备长度）
+    └─ 定长 → que_ccw_fixed<T>
 ```
 
 | | 变长 | 定长 |
 |---|---|---|
-| 单写单读 | `que_swr_buf` | `que_swr_fixed<T>` |
-| 多线程并发 | `que_mth_buf` | `que_mth_fixed<T>` |
-| 多进程 | `que_proc_buf` | `que_spw_fixed<T>` |
+| 单写单读 | `que_seq_buf` | `que_seq_fixed<T>` |
+| 多线程并发 | `que_seq_buf` | `que_seq_fixed<T>` |
+| 多进程 | `que_ccw_buf` | `que_ccw_fixed<T>` |
+
+表中给出常用选型。seq 系同样支持单写进程和多读进程挂接；需要顺序提交时也可在共享内存上使用 seq 系。
 
 **关键约束**：
-- 所有队列 `init(que_size)` **必须传 2 的幂**（内部 mask=tnum-1 位与寻址）
-- `_buf`（变长）**不存数据长度**，读者必须自备长度知识
+- 所有队列 `init(que_size)` 建议传 2 的幂（非 2 幂被 `calc_power` 安全向上取整，容量变大但不错乱）
+- `que_seq_buf` 的读者要知道业务消息长度；`que_ccw_buf` 的每条消息自带长度
 - `T` 必须 POD（定长）
 - 多线程并发**只能用 `_mth` 后缀接口**
 
@@ -48,21 +46,20 @@ last-reviewed: 2026-08-31
 
 | 锁 | 进程 | 类型 | 自旋/睡眠 | 关键特性 |
 |---|---|---|---|---|
-| `atomic_lock` | 单 | 互斥 | 自旋 | CAS；30000 自旋后 CPU_PAUSE；**不支持递归** |
+| `atomic_lock` | 单 | 互斥 | 自旋 | CAS；自旋失败累计 10000 次调用 sched_yield；**不支持递归** |
 | `atomic_rwlock` | 单 | 读写 | 自旋 | **写优先**（写等待阻塞新读）|
 | `cspinlock` | 单 | 互斥 | 自旋 | pthread_spin；构造即 init |
-| `cmutex` | 单 | 互斥 | 睡眠 | 临界区可较长；可配递归 |
-| `rwlock` | 单 | 读写 | 睡眠 | **写优先** |
+| `cmutex` | 单 | 互斥 | 睡眠 | 临界区可较长；**不支持递归**（默认属性）|
+| `rwlock` | 单 | 读写 | 睡眠 | **读者优先**（glibc 默认；写优先用 `atomic_rwlock`）|
 | `cmutex_proc` | **多** | 互斥 | 睡眠 | 必须放共享内存；robust 崩溃恢复 |
-| `swlock_proc` | **多** | 读写（写优先）| 睡眠 | 必须放共享内存；`reinit()` 崩溃恢复；带超时 |
 
 **决策规则**：
 1. **临界区极短（几行）→ 自旋**（`atomic_lock` / `atomic_rwlock` / `cspinlock`）
 2. **临界区较长（IO/系统调用）→ 睡眠**（`cmutex` / `rwlock`）
-3. **跨进程共享内存 → 必须放 SHM**（`cmutex_proc` / `swlock_proc`）
+3. **跨进程共享内存 → 必须放 SHM**（`cmutex_proc`）
 4. **必须 RAII → `clock_guard<T>` 包装**
 
-详见 [锁与同步.md §2](../使用范式/锁与同步.md#2-mlock7-锁选型矩阵--raii-守卫)。
+详见 [锁与同步.md §2](../使用范式/锁与同步.md#2-mlock6-种锁选型矩阵--raii-守卫)。
 
 ## 3. 内存池选型
 
@@ -70,27 +67,29 @@ last-reviewed: 2026-08-31
 
 ```
 跨进程共享？
-├─ 是 → shm_block_pool + shmem_block_c1h<D>
-│        （共享内存，三级寻址 area→block→data，**仅单进程写**）
+├─ 是 → shm_block_pool
+│        （共享内存，四级地址 area→page→block→data，**仅单进程写**）
 └─ 否 → 容量固定可预估？
-         ├─ 固定 → fix_pool<T>（最轻量）
-         └─ 动态增减 → dync_pool<N,T> + dync_pool_c1h<N,T>
-                      （主级动态扩展 + 线程私有缓存）
+         ├─ 固定 → pool_fixed<T>（最轻量）
+         └─ 动态增减 → 峰值受控/空块要整块归还/要崩溃恢复？
+                      ├─ 是 → pool_expand<T,ALLOC>
+                      │        （块等宽按需扩充、空块整块归还、最大缓存
+                      │         数量约束；共享内存可按供给方账本恢复）
+                      └─ 否 → pool_expand<T>（按块动态扩充，空块整块归还）
 ```
 
 线程模型（统一）：
 
 | 线程模型 | 获取 | 释放 |
 |---|---|---|
-| 单线程 | `get` | `back` |
-| 多线程 | `take` | `release` |
-| 私有缓存 c1h | `get/take` (走主级)| `back/release`（块级归还策略）|
+| 单线程 | `take(buf)` | `release(pos)` |
+| 多线程 | `take_mth(buf)` | `release_mth(pos)` |
 
 **关键约束**：
-- T 必须 POD（`data2it`/`pos2blk` 用 `offsetof` 反算地址）
-- 多线程用 `release(pos)` 才有重复释放保护；`release(buf)` 无
-- `dync_pool` 的 N 建议 `8*n-2`（如 62=8*8-2, 126），上限 126
-- `shmem_pool` 读进程**只**能 `addr2data` 只读访问；不可调 `get/release/take/back`
+- T 必须 POD（池提供原始槽位，不调用元素构造或析构）
+- 每次成功申请得到的位置号只归还一次。重复归还会破坏空闲槽位记录。
+- `shmem_pool` 读进程**只**能 `addr2page/addr2smblock` 只读访问；不可调 `get/release/take/back`
+- `pool_expand` 不支持多进程读（共享内存只用于单进程崩溃重启恢复）
 
 详见 [内存池.md §2](../使用范式/内存池.md#2-选型决策树)。
 
@@ -105,7 +104,7 @@ last-reviewed: 2026-08-31
     ├─ 单任务循环 → simple_thread（继承 do_work / need_work）
     │   ├─ CPU 密集/快响应 → 忙轮询（busyround==0）
     │   └─ I/O 密集/省 CPU → 等待触发（busyround>0 + eventfd）
-    ├─ 多生产者事件投递 + 单线程消费 → mthread（epoll + que_mth_fixed<event_info>）
+    ├─ 多生产者事件投递 + 单线程消费 → mthread（epoll + que_seq_fixed<event_info>）
     ├─ 多线程按负载分配 → mthread_pool（持 N 个 mthread）
     └─ 裸 pthread（不要循环框架）→ thread_comm::run_thread / wait_thread
 ```
@@ -126,7 +125,7 @@ last-reviewed: 2026-08-31
 | 需求 | 类 |
 |------|-----|
 | TCP 客户端/服务端 | `tcp_ch` / `aio_tcp` |
-| UDP 单播/组播/广播 | `udp_ch` / `aio_udp` |
+| UDP 单播/组播 | `udp_ch` / `aio_udp` |
 | TCP 监听端 | `tcp_listen_ch` |
 
 **强制**：`channel_attr.family = CHANNEL_FAMILY_IPV4`（IPv6 已定义但未实现）。
@@ -136,8 +135,8 @@ last-reviewed: 2026-08-31
 | 缓存类 RC | 共享底座 | 预定义 (TCP) | 预定义 (UDP) | 适用 |
 |---|---|---|---|---|
 | `aio_recv_buf` | 无（每通道独占）| `tcp_buf_ch` | `udp_buf_ch` | 少量连接，最简 |
-| `aio_recv_pool<N>` | `fix_pool` | `tcp_mtu_pool_ch` | `udp_mtu_pool_ch` | 高并发多连接，共享池 |
-| `aio_recv_que` | `que_swr_buf` | `tcp_que_ch` | `udp_que_ch` | 多通道单线程消费，**非请求应答** |
+| `aio_recv_pool<N>` | `pool_fixed` | `tcp_mtu_pool_ch` | `udp_mtu_pool_ch` | 高并发多连接，共享池 |
+| `aio_recv_que` | `que_seq_buf` | `tcp_que_ch` | `udp_que_ch` | 多通道单线程消费，**非请求应答** |
 
 **关键约束**：
 - `aio_recv_que` 不适合请求应答（共享队列消息与通道分离，无法关联响应到连接）
@@ -162,15 +161,12 @@ last-reviewed: 2026-08-31
 
 ```
 哈希表（key→value 检索）？
-├─ 动态扩展、多线程 → hash_map_mth
-├─ 启动固定、只增不删、跨进程 → hash_vec_pos + vec_fix_mem
-└─ 整型递增流序号、单线程 → ring_hash
+├─ 动态扩展、多线程 → hashmap_expand（可删除；共享内存崩溃恢复）
+│   └─ 纯堆进程内缓存池、写密集（并发插删多）→ hashmap_alloc（无 shm 需求的轻量选择，多线程写更快）
+└─ 启动固定（可删、可共享内存）→ hashmap_fixed（值直接入册）
 
 有序容器？
 └─ 几百个对象从大到小（如行情挡位）→ ring_window
-
-可扩展数组？
-└─ POD 对象 + 多线程 + 自动扩容 → smth_vec
 ```
 
 详见 [哈希与数据结构.md §2](../使用范式/哈希与数据结构.md#2-选型决策树)。
@@ -181,23 +177,23 @@ last-reviewed: 2026-08-31
 
 | 范式 | 用途 | 关键组件 |
 |------|------|----------|
-| 1. 网络服务器 | epoll 高性能 TCP 服务 | `mthread` + `aio_tcp` + `que_mth_buf` |
-| 2. 跨进程共享 | 单写多读进程间通信 | `shmem_pool` + `que_proc_buf` 或 `que_spw_fixed` |
+| 1. 网络服务器 | epoll 高性能 TCP 服务 | `mthread` + `aio_tcp` + `que_seq_buf` |
+| 2. 跨进程共享 | 单写多读进程间通信 | `shmem_pool` + `que_ccw_buf` 或 `que_ccw_fixed` |
 | 3. 重连心跳 | 长连接活性维持 | `aio_tcp` + `heart_manage` + `reconnect_ctl` + `timer_thread` |
 
-**详细可粘贴代码模板**见 [05-business-recipes.md](./05-business-recipes.md)。
+**组装代码示例**见 [05-business-recipes.md](./05-business-recipes.md)。
 
 ## 8. 决策终点速查
 
 | 业务意图 | 直接选 |
 |----------|--------|
-| 单线程生产者-消费者 | `que_swr_buf` / `que_swr_fixed<T>` |
-| 多线程任务投递 | `mthread` + `que_mth_fixed<event_info>` |
-| 高并发 TCP 服务器 | `aio_tcp<aio_recv_pool>` + `fix_pool` + `mthread_pool` |
+| 单线程生产者-消费者 | `que_seq_buf` / `que_seq_fixed<T>` |
+| 多线程任务投递 | `mthread` + `que_seq_fixed<event_info>` |
+| 高并发 TCP 服务器 | `aio_tcp<aio_recv_pool>` + `pool_fixed` + `mthread_pool` |
 | TCP 客户端带心跳 | `aio_tcp` + `heart_manage` + `reconnect_ctl` |
-| 跨进程共享（单写多读）| `shm_block_pool` + `que_spw_fixed<T>` |
-| 跨进程变长消息 | `que_proc_buf` |
-| 启动加载键值索引（SHM）| `hash_vec_pos` + `vec_fix_mem` |
+| 跨进程共享（单写多读）| `shm_block_pool` + `que_ccw_fixed<T>` |
+| 跨进程变长消息 | `que_ccw_buf` |
+| 启动加载键值索引（SHM）| `hashmap_fixed`|
 | 行情挡位（几百排序对象）| `ring_window` |
 | 进程级优雅退出 | `install_signal_hand` |
 | 周期性定时任务 | `timer_thread` |

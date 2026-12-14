@@ -720,8 +720,12 @@ namespace lb_common
 
   void *comm_utils::aligned_malloc(size_t size, size_t alignment)
   {
-    assert(alignment >= 8 && is_power_2(alignment));
-
+    if (alignment < 8)
+      alignment = 8;
+    size_t alignup = sizeof(void *);
+    while (alignup < alignment)
+      alignup <<= 1;
+    alignment = alignup;
     void *p = NULL;
     // posix_memalign 失败时 p 内容未定义（POSIX 规定），必须检查返回值
     if (::posix_memalign(&p, alignment, size) != 0)
@@ -917,7 +921,8 @@ namespace lb_common
   }
   int32 comm_utils::make_path(const char *path_name)
   {
-    // mkdir 返回 EEXIST，错误地返回 LBERR_OBJ_OPEN_FAIL。忽略 EEXIST 视为成功。
+    // mkdir 返回 EEXIST 时条件豁免：仅当已存在路径是目录（exist_path==1）才视为成功；
+    // 是普通文件等非目录时仍返回 LBERR_OBJ_OPEN_FAIL。
     if (mkdir(path_name, 0775) == 0)
       return 0;
     if (errno == EEXIST)

@@ -2,7 +2,7 @@
 //
 // 负责 98 柜台的消息组包、解析、状态管理、查询应答处理.
 // 柜台对外只提供业务 API 接口对应的发送函数, 不暴露 build 消息函数.
-// 业务发送函数内部完成组包 + 入队 (que_mth_buf::write_get_mth).
+// 业务发送函数内部完成组包 + 入队 (que_ccw_buf::write_get_mth).
 //
 // 协议状态:
 //   - 已接入 Archforce/华锐 ATP AGW 真实协议 (counter98/ vendor 协议库).
@@ -23,10 +23,9 @@
 #include "callback_manager.h"
 #include "comm_sys.h"
 #include "c98_session_cache.h"
-#include "hash_map_mth.h"
 #include "mlog.h"
 #include "order_trade_type.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 #include <pthread.h>
 
 #include <map>
@@ -89,13 +88,13 @@ namespace lb_api
     int32 init(const api_config_impl &cfg, callback_manager *cb, lb_common::lb_log *log);
 
     /// 现实操作：注入极速柜台发送队列与引擎操作出口（向极速柜台投递登录事件用）
-    void init_trade(lb_common::que_mth_buf *que, link_engine_outop *link_outop)
+    void init_trade(lb_common::que_ccw_buf *que, link_engine_outop *link_outop)
     {
       trade_send_queue_ = que;
       trade_eng_op_ = link_outop;
     }
     /// 现实操作：注入 98 链接发送队列与引擎操作出口
-    void init_gateway(lb_common::que_mth_buf *que, link_engine_outop *link_outop)
+    void init_gateway(lb_common::que_ccw_buf *que, link_engine_outop *link_outop)
     {
       gw_send_queue_ = que;
       gw_eng_op_ = link_outop;
@@ -108,6 +107,10 @@ namespace lb_api
     /// api instance 调用，处理委托撤单
     /// 现实操作：对客户撤单请求的 98 柜台撤单报单（组包入队）
     int32_t deal_cancel_req(const CancelReq &req);
+
+    /// api instance 调用，处理一户两地资金划转 (按证券账户划转资金, 810001)
+    /// 现实操作：对客户一户两地资金划转的 98 柜台划转报单（组包入队）
+    int32_t deal_fund_transfer(const BTFundTransferReq &req);
 
     /// api instance 调用，处理客户委托查询
     /// 现实操作：对客户委托查询的 98 柜台查询报单（组包入队）
@@ -185,9 +188,9 @@ namespace lb_api
     int32 deal_logout_req(const LogoutReq &req);
 
     /// engine 调用，处理账户登陆事件,检查是否需要登陆，若是构造登陆消息到o_buf;若否，发起极速柜台登陆事件，成功返回0
-    /// 成功返回消息长度，含消息头，0-不需重复登陆,<0 出错
-    /// 现实操作：对客户登录事件的 98 账户登录处理（按需构造登录报文，或转投极速柜台登录）
-    int32 deal_cust_login(const acc_login_event_info &req, char *o_buf, int32 buf_len);
+    /// 成功返回 0, 非 0 出错
+    /// 现实操作：对客户登录事件的个微柜台登录报单（组包）
+    int32 deal_cust_login(int32 &o_msglen, const acc_login_event_info &req, char *o_buf, int32 buf_len);
 
     /// 现实操作：对登录阶段失败事件的失败回调
     void ans_cust_login(const acc_login_event_info &req, int32 err_ret, const char *err_msg);
@@ -334,6 +337,10 @@ namespace lb_api
     /// 构造 98 撤单消息 (AgwMsgCancelOrder, 消息号 190001)
     void build_cancel_msg(const CancelReq &req, const C98SessionInfo *sess, lb_counter98::AgwMsgCancelOrder &msg);
 
+    /// 构造 98 按证券账户划转资金请求 (AgwExternalInsTETransFundReq, 消息号 810001)
+    void build_fund_transfer_msg(const BTFundTransferReq &req, const C98SessionInfo *sess,
+                                 lb_counter98::AgwExternalInsTETransFundReq &msg);
+
     /// 构造 98 委托查询消息 (AgwMsgExtQueryOrder, 消息号 300002)
     void build_order_query_msg(const OrderQueryReq &req, const C98SessionInfo *sess,
                                lb_counter98::AgwMsgExtQueryOrder &msg);
@@ -382,7 +389,7 @@ namespace lb_api
     /// "不需要 sync"不算失败); 发送失败返回错误码 —— 调用方按 agw 登录失败处理
     /// (RUL-27/28: 需要同步而发送失败 = agw 登录失败, 走置错误码+复位+关链;
     ///  agw 成功标志后置(RUL-28)故失败不置位, 重连后不自动重登, 由用户重新 login 发起)
-    /// @return LBAPI_OK-已发送或按配置跳过; 负数-发送错误码 (队列满/组包失败)
+    /// @return LBAPI_OK-已发送或按配置跳过; 非零-发送错误码 (队列满/组包失败)
     int32_t send_agw_sync();
 
     /// 处理 agw 用户登录应答 (AgwMsgLogin 入站, 应答语义见 field_mapping_c98.md §2)
@@ -426,6 +433,9 @@ namespace lb_api
     /// 撤单应答 (msg_type=190001 路由, 解码同 AgwMsgOrderStatusAck; 对齐 source deal_cancel_ans)
     void deal_cancel_ans(const lb_counter98::AgwMsgOrderStatusAck &msg);
 
+    /// 按证券账户划转资金应答 (810002) → on_fund_transfer_rsp
+    void deal_fund_transfer_result(const lb_counter98::AgwExternalInsTETransFundResp &msg);
+
     /// 各业务成交回报的公共字段 → 成交或委托回调；沿用分区去重。
     void deal_trade_er(const lb_counter98::AgwMsgTradeExecutionReportSeqNum &msg);
 
@@ -464,7 +474,7 @@ namespace lb_api
     /// 业务请求(委托/撤单/查询等)发送前提检查:
     /// 98 链接已建立 + agw 用户登录成功 + 该账户 98 登录成功 (任一不满足返回对应错误码)。
     /// 单次缓存查询: 通过时经 o_sess 返回会话指针, 调用方直接用于组包, 无需再查缓存。
-    /// @return LBAPI_OK-可发送(o_sess 有效), 负数-错误码 (o_sess 置空, 不发)
+    /// @return LBAPI_OK-可发送(o_sess 有效), 非零-错误码 (o_sess 置空, 不发)
     int32 check_req_precond(const char *fund_account_id, size_t fund_len, C98SessionInfo *&o_sess);
 
     /// 处理 ATP 账户登录应答 (AgwMsgCustLoginResp, 800006)
@@ -477,6 +487,8 @@ namespace lb_api
                              StreamInfo &o_stream);
     void build_api_cancel_rej(const lb_counter98::AgwMsgCancelOrder &msg, int32 err_code, CancelRsp &o_rtn,
                               StreamInfo &o_stream);
+    void build_api_fund_transfer_rej(const lb_counter98::AgwExternalInsTETransFundReq &msg, int32 err_code,
+                                     BTFundTransferRsp &o_rsp);
 
     /// C 串 → 定长 array (空格填充) —— 返回值版 (用于 security_id 整组赋值; 哑元推导宽度)
     template <size_t N>
@@ -569,9 +581,9 @@ namespace lb_api
     int16 agw_login_state = 0;                           ///< agw 用户登陆状态:0-未登陆，1-登陆中，2-登陆成功
     int16 have_agw_ok_ = 0;                              ///< agw 是否成功登陆过 (98 断线重连后据此重发 agw 登录, REQ 4.5-1)
     int16 market_type = 0;                               ///< 市场
-    lb_common::que_mth_buf *gw_send_queue_ = nullptr;    ///< 98柜台发送队列
+    lb_common::que_ccw_buf *gw_send_queue_ = nullptr;    ///< 98柜台发送队列
     link_engine_outop *gw_eng_op_ = nullptr;             ///< 98链接引擎导出的链接相关操作
-    lb_common::que_mth_buf *trade_send_queue_ = nullptr; ///< 极速柜台发送队列
+    lb_common::que_ccw_buf *trade_send_queue_ = nullptr; ///< 极速柜台发送队列
 
     /// 98 柜台无重连重登; 并发首次登录的重复消息由柜台步骤 S1 合并与 98 迟到失败忽略(val==OK)消化
     // 账户缓存: C98SessionCache (本柜台专属, fund 为键) ——
@@ -580,13 +592,13 @@ namespace lb_api
     // 不回传的组包字段 (password/user_info/feature) 缓存于会话; 委托/查询组包经会话快照
     // (get_session 指针) 按请求资金账户取身份字段。
 
-    int32 agw_login_err_ = 0;                                    ///< agw 异步登录错误码 (异步失败点设置, deal_agw_login 同步等待读取返回; 原子访问)
+    int32 agw_login_err_ = 0;                             ///< agw 异步登录错误码 (异步失败点设置, deal_agw_login 同步等待读取返回; 原子访问)
     counter_type fast_counter_type_ = counter_type::fpga; ///< 极速柜台类型(init 从配置覆盖)
-    int32_t agw_user_login_timeout_ = 10;                        ///< AGW 登录超时秒数（默认 10）
-    int32 heart_interval = 5;                                    ///< 心跳间隔
-    callback_manager *cb_mgr_ = nullptr;                         ///< 回调管理器 (deal_recv_msg 成功后回调用户)
-    lb_common::lb_log *log_ = nullptr;                           ///< 日志指针 (构造/解析失败时打错误)
-    link_engine_outop *trade_eng_op_ = nullptr;                  ///< 极速引擎导出的链接相关操作
+    int32_t agw_user_login_timeout_ = 10;                 ///< AGW 登录超时秒数（默认 10）
+    int32 heart_interval = 5;                             ///< 心跳间隔
+    callback_manager *cb_mgr_ = nullptr;                  ///< 回调管理器 (deal_recv_msg 成功后回调用户)
+    lb_common::lb_log *log_ = nullptr;                    ///< 日志指针 (构造/解析失败时打错误)
+    link_engine_outop *trade_eng_op_ = nullptr;           ///< 极速引擎导出的链接相关操作
 
     char agw_session[INNER_SESSION_LEN]; ///< agw 会话号 (ATP 协议应从 send comp id 映射)
     std::string agw_user_;               ///< 98 agw 用户名，拷贝自 cfg 的配置项

@@ -80,6 +80,10 @@ namespace lb_api
     /// @param rsp  撤单响应信息
     virtual void on_cancel_rsp(const StreamInfo &si, const CancelRsp &rsp) {}
 
+    /// 一户两地资金划转应答回调
+    /// @param rsp  一户两地资金划转应答
+    virtual void on_fund_transfer_rsp(const BTFundTransferRsp &rsp) {}
+
     /// 委托查询应答回调
     virtual void on_order_query_ans(const OrderRtn *ans_arr, const QueryAnsCtl &ctl) {}
 

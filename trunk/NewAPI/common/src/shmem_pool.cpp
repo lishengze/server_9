@@ -1,789 +1,1281 @@
-
 #include "shmem_pool.h"
 #include "mutils.h"
 
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace lb_common
 {
-
-  /**
-   * @brief 根据区域ID获取区域信息指针
-   *
-   * @param area_id 区域ID
-   * @return 区域信息指针，失败返回NULL
-   */
-  shmem_area_info *shm_block_pool::addr2area(int16 area_id)
+  int32 shm_calc_mem::calc_byte_off(int32 head_size, int32 it_num, int32 arr_it_size)
   {
-    // 边界检查：area_id 必须在 [0, area_mems.size()) 范围内
-    // 防止 shm_data_addr 来自外部时 area_id 越界导致未定义行为
-    if (unlikely(area_id < 0 || (size_t)area_id >= area_mems.size()))
-    {
-      return NULL;
-    }
-
-    shmem_area_info *tpa = area_mems[area_id];
-    if (likely(NULL != tpa))
-      return tpa;
-
-    if (is_write == 0)
-    {
-      map_lock.lock();
-      tpa = area_mems[area_id];
-      if (NULL == tpa)
-      {
-        alloc_area(tpa, area_id);
-      }
-      map_lock.unlock();
-    }
-    return tpa;
+    return static_cast<int32>(ALIGN_UP(int64(head_size) + int64(it_num) * arr_it_size, 8));
   }
 
-  /**
-   * @brief 单线程获取页块
-   *
-   * @param o_block 输出参数，返回获取到的块指针
-   * @param data_type 数据类型
-   * @param data_size 数据大小
-   * @return 成功返回0，失败返回错误码
-   */
-  int32 shm_block_pool::get_block(shmem_block_info *&o_block, int32 data_type, int32 data_size)
+  int32 shm_calc_mem::calc_data_off(int32 head_size, int32 it_num, int32 arr_it_size,
+                                    int32 it_size)
   {
-    shmem_block_info *rb = NULL;
-    while (NULL != free_area)
-    {
-      rb = take_area_block();
-      if (likely(NULL != rb))
-      {
-        build_block_data(rb, data_type, data_size);
-        o_block = rb;
-        return 0;
-      }
-      pop_area_list();
-    }
-
-    int32 tid = atomic_load32(&(area0->area_num));
-    // 修复：area_num 超出 area_mems 容量（默认 16384）时直接返回错误，
-    // 避免 (int16)(tid & 0xffff) 截到负值或 alloc_area 生成错误 shm 名。
-    // if (unlikely(tid < 0 || tid >= (int32)area_mems.size())) {
-    //  return LBERR_OBJ_NUM_LIMIT;
-    //}
-    shmem_area_info *tpa = NULL;
-    int32 ret = alloc_area(tpa, (int16)(tid & 0xffff));
-    if (ret >= 0)
-    {
-      add_area_list(tpa);
-      rb = take_area_block();
-      // P2-8: take_area_block 可能返回 NULL（free_block<0 等异常），
-      // 直接传给 build_block_data 会写越界。
-      if (NULL == rb)
-      {
-        return LBERR_OBJ_IS_EMPTY;
-      }
-      build_block_data(rb, data_type, data_size);
-      o_block = rb;
-      return 0;
-    }
-    return ret;
+    int64 bits_off = ALIGN_UP(int64(head_size) + int64(it_num) * arr_it_size, 8);
+    return static_cast<int32>(ALIGN_UP(bits_off + it_num * sizeof(int8), it_size));
   }
-  /**
-   * @brief 多线程获取页块
-   *
-   * @param o_block 输出参数，返回获取到的块指针
-   * @param data_type 数据类型
-   * @param data_size 数据大小
-   * @return 成功返回0，失败返回错误码
-   */
-  int32 shm_block_pool::take_block(shmem_block_info *&o_block, int32 data_type, int32 data_size)
+
+  int32 shm_calc_mem::calc_iterm_num(int64 mem_size, int32 head_size, int32 it_size,
+                                     int32 arr_it_size, int32 &o_it_num)
   {
-    shmem_block_info *rb = NULL;
+    // 至少要装下管理记录加一个单位，否则参数不可用。
+    int64 tmin_size = int64(head_size) + it_size + arr_it_size + 1;
+    if (mem_size < tmin_size)
+      return LBERR_ARGV_WRONG;
 
-    area0->mlock.lock();
-    while (NULL != free_area)
+    // 每个成员，附加数组占位+是否使用的单字节
+    int64 high = std::min<int64>((mem_size - head_size) / (arr_it_size + sizeof(int8) + it_size), INT32_MAX);
+    for (; high > 0; --high)
     {
-      rb = take_area_block();
-      if (likely(NULL != rb))
+      int64 bytemap = ALIGN_UP(head_size + high * arr_it_size, 8);
+      int64 datastart = ALIGN_UP(bytemap + high * sizeof(int8), it_size);
+      if (datastart <= INT32_MAX && datastart + high * it_size <= mem_size)
       {
-        area0->mlock.unlock();
-
-        build_block_data(rb, data_type, data_size);
-        o_block = rb;
+        o_it_num = static_cast<int32>(high);
         return 0;
       }
-      pop_area_list();
     }
-    area0->mlock.unlock();
+    return LBERR_ARGV_WRONG;
+  }
 
-    map_lock.lock();
-    int32 tid = atomic_load32(&(area0->area_num));
-    // 修复：area_num 超出 area_mems 容量（默认 16384）时直接返回错误，
-    // 避免 (int16)(tid & 0xffff) 截到负值或 alloc_area 生成错误 shm 名。
-    // if (unlikely(tid < 0 || tid >= (int32)area_mems.size()))
-    //{
-    //  return LBERR_OBJ_NUM_LIMIT;
-    //}
-    shmem_area_info *tpa = NULL;
-    int32 ret = alloc_area(tpa, (int16)(tid & 0xffff));
-    map_lock.unlock();
+  shm_block_pool::shmem_area_info *shm_block_pool::addr2area(int8 area_id)
+  {
+    if (unlikely(area_id < 0 || area_id >= shm_area_max_num))
+      return nullptr;
+    // 已映射区域直接返回；只有读端首次挂接时才读取共享区域数量。
+    shmem_area_info *area = atomic_load_ptr(&area_mems[area_id]);
+    if (area || is_write)
+      return area;
 
-    if (ret >= 0)
+    if (!area0 || area_id >= get_cur_area_num())
+      return nullptr;
+
+    clock_guard<cmutex> mapping_guard(map_lock);
+    area = atomic_load_ptr(&area_mems[area_id]);
+    if (!area)
+    {
+      if (map_area(area, area_id, false) < 0)
+        return nullptr;
+      atomic_store_ptr(&area_mems[area_id], area);
+    }
+    return area;
+  }
+
+  char *shm_block_pool::addr2page(shm_data_addr &addr)
+  {
+    shm_data_addr local;
+    shm_addr_set(local, addr);
+    if (local.page_id < 0 || local.page_id >= area_page_num)
+      return nullptr;
+    shmem_area_info *area = addr2area(local.area_id);
+    if (!area)
+      return nullptr;
+    int64 offset = int64(local.page_id) << page_size_bits;
+    return reinterpret_cast<char *>(area) + area->page_start_off + offset;
+  }
+
+  char *shm_block_pool::take_one_page_locked(shm_data_addr &addr)
+  {
+    drop_full_area_head_locked();
+    shmem_area_info *area = free_area;
+    if (!area)
+      return nullptr;
+
+    // 取尽也保留链头，若下一次申请前归还页，可直接再用。
+    // 先删空闲数组，再设置使用标识
+    int32 id = area->free_pages[area->free_page_pos++];
+    atomic_write_fence();
+    *(shm_calc_mem::byte_get(area, area->bytemap_off, id)) = 1;
+    shm_addr_set(addr, area->area_id, id);
+    int64 offset = int64(id) << page_size_bits;
+    return reinterpret_cast<char *>(area) + area->page_start_off + offset;
+  }
+
+  int32 shm_block_pool::take_page(char *&o_mem, shm_data_addr &o_addr)
+  {
+    o_mem = nullptr;
+    if (unlikely(!area0 || !is_write))
+      return LBERR_OBJ_STATE_LIMIT;
+    for (;;)
     {
       area0->mlock.lock();
-      add_area_list(tpa);
-      rb = take_area_block();
-      area0->mlock.unlock();
-
-      // P2-8: take_area_block 可能返回 NULL（free_block<0 等异常），
-      // 直接传给 build_block_data 会写越界。
-      if (NULL == rb)
+      o_mem = take_one_page_locked(o_addr);
+      if (likely(o_mem != nullptr))
       {
-        return LBERR_OBJ_IS_EMPTY;
-      }
-      build_block_data(rb, data_type, data_size);
-      o_block = rb;
-      return 0;
-    }
-    return ret;
-  }
-
-  /**
-   * @brief 构建块数据结构
-   *
-   * @param pb 块指针
-   * @param data_type 数据类型
-   * @param data_size 数据大小
-   */
-  void shm_block_pool::build_block_data(shmem_block_info *pb, int32 data_type, int32 data_size)
-  {
-    init_shm_unit(pb->next_block);
-    int16 tnum = calc_block_data(pb->head_size, data_size);
-    pb->data_size = data_size;
-    pb->mlock.init();
-    pb->data_type = data_type;
-    pb->first_pos = 0;
-    pb->data_num = tnum;
-
-    for (int16 i = 0; i < tnum; i++)
-    {
-      pb->data_free_pos[i] = i;
-    }
-  }
-  /**
-   * @brief 计算块可容纳的数据数量和头部大小
-   *
-   * @param o_head_size 输出参数，返回头部大小
-   * @param data_size 数据大小
-   * @return 可容纳的数据数量
-   */
-  int16 shm_block_pool::calc_block_data(int32 &o_head_size, int32 data_size)
-  {
-    // 计算能装下的最大数据项数。
-    // 块布局：[块头(48字节)] [tn 个 free_pos (2*tn字节)] [对齐 padding] [tn 个数据]
-    // 数据起始位置 = ALIGN_UP(48 + 2*tn, 64)，从此位置开始存数据
-    // 总占用 = head_size + tn * data_size ≤ block_size
-    //
-    // 优化：不需要 ts 已对齐到 64——只要数据起始位置 64 对齐即可
-    // 这避免了 ts 没对齐时强制减小 tn 的浪费
-    //
-    // 契约：本函数保证返回 tn > 0，调用方应保证 data_size 不至于连一个都装不下。
-    //       若 data_size 过大导致无法装下，应在调用方（init/get_block/take_block）提前校验。
-    int32 tn = (block_size - sizeof(shmem_block_info)) / (data_size + (int32)sizeof(int16));
-    // 断言：调用方必须保证 tn >= 1（data_size 合理）
-    assert(tn > 0);
-    if (unlikely(tn <= 0))
-    {
-      o_head_size = 0;
-      return 0;
-    }
-    // 循环直到数据起始位置+数据区 <= block_size
-    while (true)
-    {
-      int32 head_size_now = ALIGN_UP(sizeof(shmem_block_info) + (int32)sizeof(int16) * tn, 64);
-      if ((int64)head_size_now + (int64)tn * data_size <= block_size)
-        break;
-      tn--;
-      // 断言：保证 tn > 0（按递减逻辑必能找到解）
-      assert(tn > 0);
-      if (unlikely(tn < 0))
-      {
-        o_head_size = 0;
+        area0->mlock.unlock();
         return 0;
       }
+      int8 observed_count = get_cur_area_num();
+      area0->mlock.unlock();
+
+      shmem_area_info *new_area = nullptr;
+      map_lock.lock();
+      int32 rc = expand_area_locked(new_area, observed_count, false);
+      if (likely(rc == 1))
+      {
+        add_new_area(new_area);
+      }
+      map_lock.unlock();
+      if (unlikely(rc < 0))
+      {
+        return rc;
+      }
     }
-    o_head_size = ALIGN_UP(sizeof(shmem_block_info) + (int32)sizeof(int16) * tn, 64);
-    return tn;
   }
 
-  /**
-   * @brief 单线程释放页块
-   *
-   * @param pblock 要释放的块指针
-   */
-  void shm_block_pool::back_block(shmem_block_info *pblock)
+  int32 shm_block_pool::release_page(shm_data_addr &addr)
   {
-    pblock->flag = 1;
-    pblock->data_type = 0;
-    pblock->mlock.init();
-    pblock->first_pos = 0;
-    pblock->data_num = 0;
-    init_shm_unit(pblock->prev_block);
+    if (unlikely(!area0 || !is_write))
+      return LBERR_OBJ_STATE_LIMIT;
+    shm_data_addr reladdr;
+    shm_addr_set(reladdr, addr);
+    if (unlikely(uint32(reladdr.area_id) >= uint32(get_cur_area_num()) ||
+                 uint32(reladdr.page_id) >= uint32(area_page_num)))
+      return LBERR_ARGV_WRONG;
 
-    back_area_block(area_mems[pblock->area_id], pblock);
-  }
-  /**
-   * @brief 多线程释放页块
-   *
-   * @param pblock 要释放的块指针
-   */
-  void shm_block_pool::release_block(shmem_block_info *pblock)
-  {
-    pblock->flag = 1;
-    pblock->data_type = 0;
-    pblock->mlock.init();
-    pblock->first_pos = 0;
-    pblock->data_num = 0;
-    init_shm_unit(pblock->prev_block);
+    shmem_area_info *area = atomic_load_ptr(&area_mems[reladdr.area_id]);
+    if (unlikely(!area))
+      return LBERR_ARGV_WRONG;
 
     area0->mlock.lock();
-    back_area_block(area_mems[pblock->area_id], pblock);
+    int32 rc = return_page_locked(area, reladdr);
     area0->mlock.unlock();
+    return rc;
   }
 
-  /**
-   * @brief 分配共享内存区域
-   *
-   * @param o_area 输出参数，返回分配的区域指针
-   * @param area_id 区域ID
-   * @return 成功返回共享内存存在状态，失败返回错误码
-   */
-  int32 shm_block_pool::alloc_area(shmem_area_info *&o_area, int16 area_id)
+  int32 shm_block_pool::return_page_locked(shmem_area_info *area, shm_data_addr &reladdr)
   {
-    char tname[256];
-    std::memset(tname, 0, sizeof(tname));
-    std::snprintf(tname, sizeof(tname) - 1, "%s_area_%d", shm_name, area_id);
-
-    void *tpm = NULL;
-    int32 is_create = is_write;
-    int32 shmisexist = comm_utils::map_shm(tpm, tname, area_size, is_hugepage, is_create);
-    if (shmisexist < 0)
+    if (unlikely(area->free_page_pos > area->total_page_num ||
+                 area->free_page_pos <= 0))
     {
-      o_area = NULL;
-      return shmisexist;
+      return LBERR_OBJ_STATE_LIMIT;
     }
+    bool was_full = area->free_page_pos == area->total_page_num;
+    // 重复归还拒绝，不动账本；先清除使用标识，再加入空闲数组
+    int8 *used = (shm_calc_mem::byte_get(area, area->bytemap_off, reladdr.page_id));
+    if (unlikely(*used == 0))
+      return LBERR_OBJ_STATE_LIMIT;
+    *used = 0;
+    atomic_write_fence();
+    area->free_pages[--area->free_page_pos] = reladdr.page_id;
+    // 之前无空闲页，当前有了一个空闲，区域加入空闲区域表
+    if (was_full)
+      add_area_list_locked(area);
+    return 0;
+  }
 
-    shmem_area_info *ta = (shmem_area_info *)tpm;
-    if (area_id == 0)
-    {
-      area0 = ta;
-    }
+  /********* */
+  char *shm_block_pool::addr2smblock(shm_data_addr &addr)
+  {
+    shm_data_addr local;
+    shm_addr_set(local, addr);
+    if (local.block_id < 0 || local.block_id >= page_smblock_num)
+      return nullptr;
 
-    if (is_create == 1)
+    shmem_area_info *area = addr2area(local.area_id);
+    if (!area)
+      return nullptr;
+    int64 offset = int64(local.page_id) << page_size_bits;
+    shmem_smblock_page *page = reinterpret_cast<shmem_smblock_page *>(
+        reinterpret_cast<char *>(area) + area->page_start_off + offset);
+    if (!valid_small_page(page, local))
+      return nullptr;
+    return reinterpret_cast<char *>(page) + page->block_start_off +
+           int32(local.block_id) * shm_smblock_size;
+  }
+
+  int32 shm_block_pool::take_smblock(char *&o_mem, shm_data_addr &o_addr)
+  {
+    o_mem = nullptr;
+    if (unlikely(!area0 || !is_write))
+      return LBERR_OBJ_STATE_LIMIT;
+    for (;;)
     {
-      if (shmisexist == 0 || ta->state == 0 || area0->state == 0)
+      area0->mlock.lock();
+      drop_full_small_head_locked();
+      shmem_smblock_page *page = free_small_page;
+      // 空页懒回收：归还留在链上的全空页，单块申请访问时还给区域。
+      while (unlikely(nullptr != page && page->free_block_pos == 0))
       {
-        init_area(ta, area_id);
+        shmem_area_info *tarea = addr2area(page->addr.area_id);
+        return_small_page_locked(tarea, page);
+        page = free_small_page;
       }
-      else
+      if (likely(nullptr != page))
       {
-        // 几何参数一致性校验：原版仅放在 assert 中，Release（-DNDEBUG）下被剔除，
-        // 导致不同 block_size 的进程互相挂接后所有寻址错乱。改为运行时检查并返回错误。
-        if (ta->area_size != area_size || ta->block_size != block_size || ta->is_hugepage != is_hugepage ||
-            ta->area_id != area_id)
-        {
-          o_area = NULL;
-          return LBERR_ATTR_SET_FAIL;
-        }
+        // 先删空闲数组，再设置使用标识
+        int16 id = page->free_blocks[page->free_block_pos++];
+        atomic_write_fence();
+        *shm_calc_mem::byte_get(page, page->bytemap_off, id) = 1;
+        o_mem = reinterpret_cast<char *>(page) + page->block_start_off +
+                id * shm_smblock_size;
+        shm_addr_set(o_addr, page->addr, id, 0);
+        area0->mlock.unlock();
+        return 0;
+      }
+      page = take_small_page_locked();
+      if (likely(nullptr != page))
+      {
+        // 初始的空闲块编号和槽位一一对应，直接取。
+        // 先删空闲数组，再设置使用标识
+        page->free_block_pos = 1;
+        atomic_write_fence();
+        *(shm_calc_mem::byte_start(page, page->bytemap_off)) = 1;
+        o_mem = reinterpret_cast<char *>(page) + page->block_start_off;
+        shm_addr_set(o_addr, page->addr, static_cast<int16>(0), 0);
+        area0->mlock.unlock();
+        return 0;
+      }
+      int8 observed_count = get_cur_area_num();
+      area0->mlock.unlock();
+
+      shmem_area_info *new_area = nullptr;
+      map_lock.lock();
+      int32 rc = expand_area_locked(new_area, observed_count, false);
+      if (likely(rc == 1))
+      {
+        add_new_area(new_area);
+      }
+      map_lock.unlock();
+      if (unlikely(rc < 0))
+      {
+        return rc;
+      }
+    }
+  }
+
+  shm_block_pool::shmem_smblock_page *shm_block_pool::take_small_page_locked()
+  {
+    shm_data_addr addr;
+    char *mem = take_one_page_locked(addr);
+    if (!mem)
+      return nullptr;
+
+    shmem_smblock_page *page = reinterpret_cast<shmem_smblock_page *>(mem);
+    init_small_page(page, addr, false);
+    link_small_page_locked(page);
+    return page;
+  }
+
+  void shm_block_pool::init_small_page(shmem_smblock_page *page, shm_data_addr &addr,
+                                       bool set_used)
+  {
+    shm_addr_set(page->addr, addr);
+    shm_addr_init(page->next_free);
+    page->bytemap_off = shm_calc_mem::calc_byte_off(sizeof(shmem_smblock_page),
+                                                    page_smblock_num, sizeof(int16));
+    page->block_start_off = shm_calc_mem::calc_data_off(sizeof(shmem_smblock_page),
+                                                        page_smblock_num, sizeof(int16), shm_smblock_size);
+    page->total_block_num = page_smblock_num;
+    int8 *pbytes = shm_calc_mem::byte_start(page, page->bytemap_off);
+
+    if (!set_used)
+    {
+      std::memset(pbytes, 0, page_smblock_num * sizeof(int8));
+      page->free_block_pos = 0;
+      for (int16 i = 0; i < page_smblock_num; ++i)
+      {
+        page->free_blocks[i] = i;
       }
     }
     else
     {
-      // 读进程：必须挂接到已存在的 shm（shmisexist==1），几何参数必须一致。
-      // 原 assert 在 Release 下消失，读进程会使用未初始化 ta 继续操作。
-      if (shmisexist != 1)
+      std::memset(pbytes, 1, page_smblock_num * sizeof(int8));
+      page->free_block_pos = page_smblock_num;
+      for (int16 i = 0; i < page_smblock_num; ++i)
       {
-        o_area = NULL;
-        return LBERR_SHM_MAP_FAIL;
+        page->free_blocks[i] = i;
       }
-      if (ta->area_size != area_size || ta->block_size != block_size || ta->is_hugepage != is_hugepage ||
-          ta->area_id != area_id)
+    }
+  }
+
+  int32 shm_block_pool::release_smblock(shm_data_addr &addr)
+  {
+    if (unlikely(!area0 || !is_write))
+      return LBERR_OBJ_STATE_LIMIT;
+    shm_data_addr reladdr;
+    shm_addr_set(reladdr, addr);
+    if (unlikely(uint32(reladdr.area_id) >= uint32(get_cur_area_num()) ||
+                 uint32(reladdr.page_id) >= uint32(area_page_num) ||
+                 uint32(reladdr.block_id) >= uint32(page_smblock_num)))
+      return LBERR_ARGV_WRONG;
+
+    shmem_area_info *area = atomic_load_ptr(&area_mems[reladdr.area_id]);
+    if (unlikely(!area))
+      return LBERR_ARGV_WRONG;
+
+    area0->mlock.lock();
+    shmem_smblock_page *page = small_page(area, reladdr);
+    if (unlikely(!page))
+    {
+      area0->mlock.unlock();
+      return LBERR_ARGV_WRONG;
+    }
+    if (unlikely(page->free_block_pos > page->total_block_num ||
+                 page->free_block_pos <= 0))
+    {
+      area0->mlock.unlock();
+      return LBERR_OBJ_STATE_LIMIT;
+    }
+
+    bool was_full = page->free_block_pos == page->total_block_num;
+    // 重复归还拒绝，不动账本；先清除使用标识，再加入空闲数组
+    int8 *used = (shm_calc_mem::byte_get(page, page->bytemap_off, reladdr.block_id));
+    if (unlikely(*used == 0))
+    {
+      area0->mlock.unlock();
+      return LBERR_OBJ_STATE_LIMIT;
+    }
+    *used = 0;
+    atomic_write_fence();
+    page->free_blocks[--page->free_block_pos] = reladdr.block_id;
+    // 全空页留在链上，由单块申请访问时懒回收还给区域
+    if (was_full)
+      link_small_page_locked(page);
+    area0->mlock.unlock();
+    return 0;
+  }
+
+  void shm_block_pool::return_small_page_locked(shmem_area_info *area, shmem_smblock_page *page)
+  {
+    // 最后一块归还才查链。先摘掉小块页，再把这一个页号放回区域。
+    shmem_smblock_page *prev = nullptr;
+    for (shmem_smblock_page *current = free_small_page; current; current = small_page(current->next_free))
+    {
+      if (current == page)
       {
-        o_area = NULL;
+        if (likely(nullptr == prev))
+        {
+          shm_addr_set(area0->small_block_page, page->next_free);
+          free_small_page = small_page(page->next_free);
+          shm_addr_init(page->next_free);
+        }
+        else
+        {
+          shm_addr_set(prev->next_free, page->next_free);
+          shm_addr_init(page->next_free);
+        }
+        // 此处 coredump， 该页丢失，设计允许
+        shm_data_addr reladdr;
+        shm_addr_set(reladdr, page->addr);
+        return_page_locked(area, reladdr);
+        return;
+      }
+      prev = current;
+    }
+  }
+
+  shm_block_pool::shmem_smblock_page *shm_block_pool::small_page(shmem_area_info *area,
+                                                                 shm_data_addr &addr)
+  {
+    shm_data_addr local;
+    shm_addr_set(local, addr);
+    if (local.page_id < 0 || local.page_id >= area_page_num)
+      return nullptr;
+    int64 offset = int64(local.page_id) << page_size_bits;
+    shmem_smblock_page *page = reinterpret_cast<shmem_smblock_page *>(
+        reinterpret_cast<char *>(area) + area->page_start_off + offset);
+    return valid_small_page(page, local) ? page : nullptr;
+  }
+
+  void shm_block_pool::init_area(shmem_area_info *area, int8 area_id, bool set_used)
+  {
+    atomic_store16(&area->state, 0);
+    area->mlock.init();
+    area->max_area_num = max_area_num;
+    area->next_free_area = -1;
+    area->first_free_area = -1;
+    area->area_id = area_id;
+    area->area_num = area_id == 0 ? 1 : 0;
+    area->page_size_bits = page_size_bits;
+    shm_addr_init(area->small_block_page);
+    area->page_start_off = shm_calc_mem::calc_data_off(sizeof(shmem_area_info), area_page_num,
+                                                       sizeof(int32), get_page_size());
+    area->bytemap_off = shm_calc_mem::calc_byte_off(sizeof(shmem_area_info), area_page_num,
+                                                    sizeof(int32));
+    area->total_page_num = area_page_num;
+    area->area_size = area_size;
+    int8 *pbytes = shm_calc_mem::byte_start(area, area->bytemap_off);
+
+    if (!set_used)
+    {
+      std::memset(pbytes, 0, area_page_num * sizeof(int8));
+      area->free_page_pos = 0;
+      for (int32 i = 0; i < area->total_page_num; ++i)
+      {
+        area->free_pages[i] = i;
+      }
+    }
+    else
+    {
+      std::memset(pbytes, 1, area_page_num * sizeof(int8));
+      area->free_page_pos = area->total_page_num;
+      for (int32 i = 0; i < area->total_page_num; ++i)
+      {
+        area->free_pages[i] = i;
+      }
+    }
+
+    atomic_store16(&area->state, 1);
+  }
+
+  bool shm_block_pool::valid_area(shmem_area_info *area, int8 area_id) const
+  {
+    return atomic_load16(&area->state) == 1 &&
+           area->area_id == area_id && area->area_size == area_size &&
+           area->page_size_bits == page_size_bits &&
+           area->max_area_num == max_area_num &&
+           area->total_page_num == area_page_num;
+  }
+
+  int32 shm_block_pool::map_area(shmem_area_info *&o_area, int8 area_id, bool set_used)
+  {
+    o_area = nullptr;
+    char name[256];
+    int id = area_id;
+    std::snprintf(name, sizeof(name), "%s_area_%d", shm_name, id);
+    void *mem = nullptr;
+    int32 rc;
+    int fd = ::shm_open(name, O_RDWR, 0);
+    if (fd >= 0)
+    {
+      // 先以独立 fd 核对已有对象大小，再交给 map_shm 打开映射；
+      // 两次 open 之间对象若被删建，存在改挂新空区的窗口
+      struct stat info;
+      if (::fstat(fd, &info) != 0)
+      {
+        ::close(fd);
+        return LBERR_ATTR_GET_FAIL;
+      }
+      if (info.st_size != area_size)
+      {
+        ::close(fd);
         return LBERR_ATTR_SET_FAIL;
       }
 
-      while (ta->state == 0)
-      {
-        comm_utils::sleep_us(10);
-      }
+      ::close(fd);
     }
 
-    area_mems[area_id] = ta;
-    o_area = ta;
+    rc = comm_utils::map_shm(mem, name, area_size, 0, is_write ? 1 : 0);
+    if (rc < 0)
+      return rc;
 
-    if (is_create == 1)
+    shmem_area_info *area = static_cast<shmem_area_info *>(mem);
+
+    if (rc == 0)
     {
-      int32 tan = atomic_load32(&(area0->area_num));
-      do
+      if (area_id > 0 && area_id < area0->area_num - 1)
       {
-        if (tan >= area_id + 1)
+        comm_utils::unmap_shm(mem, area_size);
+        return LBERR_MEM_ALLOC_FAIL;
+      }
+      // 这是写者新建共享内存，初始化
+      init_area(area, area_id, set_used);
+      o_area = area;
+      return 0;
+    }
+    // 共享内存已存在
+    if (is_write)
+    {
+      if (area->state == 1)
+      {
+        // 初始化过，审查两次设置是否一致；不符为既有对象属性与本次参数不符
+        if (!valid_area(area, id))
         {
-          break;
-        }
-        if (atomic_cas32(&(area0->area_num), &tan, area_id + 1))
-          break;
-      } while (true);
-    }
-
-    return shmisexist;
-  }
-
-  /**
-   * @brief 初始化区域信息
-   *
-   * @param pinfo 区域信息指针
-   * @param area_id 区域ID
-   */
-  void shm_block_pool::init_area(shmem_area_info *pinfo, int16 area_id)
-  {
-    pinfo->state = 0;
-    pinfo->mlock.init();
-    pinfo->first_free = -1; // 仅第一个区域有效
-    pinfo->next_free = -1;
-    pinfo->free_block = -1;
-    pinfo->free_block_num = 0;
-    pinfo->area_id = area_id;
-    pinfo->is_hugepage = is_hugepage;
-    pinfo->block_size = block_size;
-    pinfo->all_block_num = 0;
-
-    pinfo->area_num = 0; // 仅第一个区域有效
-    pinfo->state = 0;
-    pinfo->area_size = area_size;
-    std::memset(pinfo->reserved, 0, sizeof(pinfo->reserved));
-
-    char *tpb_first = ((char *)(pinfo)) + sizeof(shmem_area_info);
-    shmem_block_info *tpb_next = NULL;
-    int32 tbn = calc_area_block_num();
-    for (int32 i = tbn - 1; i >= 0; i--)
-    {
-      shmem_block_info *tpb = (shmem_block_info *)(tpb_first + (i * block_size));
-      init_block(tpb_next, tpb, area_id, i);
-      tpb_next = tpb;
-    }
-
-    pinfo->free_block = 0;
-    pinfo->free_block_num = tbn;
-    pinfo->all_block_num = tbn;
-    pinfo->state = 1;
-  }
-  /**
-   * @brief 初始化块信息
-   *
-   * @param pnext 下一个块指针
-   * @param pb 当前块指针
-   * @param area_id 区域ID
-   * @param block_id 块ID
-   */
-  void shm_block_pool::init_block(shmem_block_info *pnext, shmem_block_info *pb, int16 area_id, int32 block_id)
-  {
-    init_shm_unit(pb->prev_block);
-    pb->head_size = 0; // 保持data从64字节对齐开始
-    pb->data_size = 0;
-    pb->block_id = block_id;
-    pb->area_id = area_id;
-    pb->flag = 1; // 0-idle,1-arealist,2-freelist,3-usedlist
-    pb->mlock.init();
-    pb->data_type = 0;
-    pb->first_pos = 0;
-    pb->data_num = 0;
-    pb->block_size = block_size;
-
-    if (NULL != pnext)
-    {
-      // set_shm_unit(pnext->prev_block,area_id,-1,block_id);
-      set_shm_unit(pb->next_block, pnext->area_id, -1, pnext->block_id);
-    }
-    else
-    {
-      init_shm_unit(pb->next_block);
-    }
-  }
-  /**
-   * @brief 计算区域可容纳的块数量
-   *
-   * @return 块数量
-   */
-  int32 shm_block_pool::calc_area_block_num()
-  {
-    int64 tb_num = (area_size - sizeof(shmem_area_info)) / block_size;
-    return (int32)(tb_num & 0xfffffff);
-  }
-
-  /**
-   * @brief 恢复区域信息
-   *
-   * @param pinfo 区域信息指针
-   * @param area_id 区域ID
-   */
-  void shm_block_pool::recove_area(shmem_area_info *pinfo, int16 area_id)
-  {
-    char *tpb_first = ((char *)(pinfo)) + sizeof(shmem_area_info);
-    shmem_block_info *tpb_next = NULL;
-    int32 tb_free_n = 0;
-    int32 tbn = pinfo->all_block_num;
-    for (int32 i = tbn - 1; i >= 0; i--)
-    {
-      shmem_block_info *tpb = (shmem_block_info *)(tpb_first + (i * block_size));
-      if (tpb->first_pos == 0)
-      {
-        init_block(tpb_next, tpb, area_id, i);
-        tpb_next = tpb;
-        tb_free_n++;
-      }
-    }
-
-    if (tb_free_n > 0)
-    {
-      pinfo->free_block = tpb_next->block_id;
-      pinfo->free_block_num = tb_free_n;
-    }
-    else
-    {
-      pinfo->free_block = -1;
-      pinfo->free_block_num = 0;
-    }
-    pinfo->state = 1;
-  }
-
-  /**
-   * @brief 计算指定数据大小可容纳的数据数量
-   *
-   * @param data_size 数据大小
-   * @return 可容纳的数据数量
-   */
-  int16 shm_block_pool::calc_block_data_num(int32 data_size)
-  {
-    int32 ts_head = 0;
-    return calc_block_data(ts_head, data_size);
-  }
-
-  /**
-   * @brief 初始化共享内存池
-   *
-   * @param prev_name 共享内存名称前缀
-   * @param tarea_size 区域大小
-   * @param tblock_size 块大小
-   * @param used_hugepage 是否使用大页面
-   * @param create_mem 是否创建内存
-   * @return 成功返回0，失败返回错误码
-   */
-  int32 shm_block_pool::init(const char *prev_name, int64 tarea_size, int32 tblock_size, int16 used_hugepage,
-                             int16 create_mem)
-  {
-    // map_lock.init();
-    map_lock.lock();
-
-    area0 = NULL;
-    free_area = NULL;
-    block_size = tblock_size;
-    shm_exist = 0;
-    if (create_mem == 0)
-      is_write = 0;
-    else
-      is_write = 1;
-    is_hugepage = used_hugepage;
-    area_size = tarea_size;
-    std::memset(shm_name, 0, sizeof(shm_name));
-    comm_utils::str_copy_safe(shm_name, (int32)sizeof(shm_name), prev_name, (int32)sizeof(shm_name)); //(int32) std::strlen(prev_name));
-
-    area_mems.resize(16384);
-    for (uint32 i = 0; i < area_mems.size(); i++)
-    {
-      area_mems[i] = NULL;
-    }
-
-    int32 ret = init_mem();
-    map_lock.unlock();
-    return ret;
-  }
-  /**
-   * @brief 初始化内存
-   *
-   * @return 成功返回0，失败返回错误码
-   */
-  int32 shm_block_pool::init_mem()
-  {
-    shmem_area_info *tpa = NULL;
-    int32 ret = alloc_area(tpa, 0);
-    if (ret < 0)
-    {
-      return ret;
-    }
-    if (ret == 0)
-    {
-      area0->mlock.lock();
-      add_area_list(tpa);
-      area0->mlock.unlock();
-      shm_exist = 0;
-      return ret;
-    }
-
-    shm_exist = 1;
-    int32 tarea_num = atomic_load32(&(area0->area_num));
-    // 修复：area_num 超出 area_mems.size() 时 area_mems[i] OOB 读。
-    // if (tarea_num > (int32)area_mems.size())
-    //{
-    //  tarea_num = (int32)area_mems.size();
-    //}
-    for (int32 i = 1; i < tarea_num; i++)
-    {
-      ret = alloc_area(tpa, (int16)(i & 0xffff));
-      if (ret < 0)
-      {
-        return ret;
-      }
-    }
-
-    if (is_write != 0)
-    {
-      area0->mlock.lock();
-
-      area0->first_free = -1;
-      area0->next_free = -1;
-      for (int32 i = tarea_num - 1; i >= 0; i--)
-      {
-        tpa = area_mems[i];
-        tpa->next_free = -1;
-        if (tpa->free_block != -1)
-        {
-          add_area_list(tpa);
+          comm_utils::unmap_shm(mem, area_size);
+          return LBERR_ATTR_SET_FAIL;
         }
       }
-
-      area0->mlock.unlock();
+      else
+      {
+        if (area_id > 0 && area_id < area0->area_num - 1)
+        {
+          comm_utils::unmap_shm(mem, area_size);
+          return LBERR_MEM_ALLOC_FAIL;
+        }
+        // 未初始化过，初始化
+        init_area(area, area_id, set_used);
+      }
     }
-    return 0;
+    else
+    {
+      // 读者，检查等待初始化
+      int32 trytimes = 5000;
+      while (atomic_load16(&area->state) != 1 && trytimes > 0)
+      {
+        comm_utils::sleep_ms(2);
+        trytimes--;
+      }
+      if (atomic_load16(&area->state) != 1)
+      {
+        comm_utils::unmap_shm(mem, area_size);
+        return LBERR_OBJ_STATE_LIMIT;
+      }
+      // 初始化过，审查设置是否一致
+      if (!valid_area(area, id))
+      {
+        comm_utils::unmap_shm(mem, area_size);
+        return LBERR_NOT_SUPPORT;
+      }
+    }
+    o_area = area;
+    return rc;
   }
-  /**
-   * @brief 关闭共享内存池
-   */
-  void shm_block_pool::close()
+
+  int32 shm_block_pool::expand_area_locked(shmem_area_info *&o_area, int8 observed_count, bool set_used)
   {
-    map_lock.lock();
-    if (NULL == area0)
+    if (unlikely(observed_count >= max_area_num))
     {
-      shm_exist = 0;
-      map_lock.unlock();
-      return;
-    }
-    if (is_write == 0)
-    {
-      map_lock.unlock();
-      return;
+      return LBERR_OBJ_NUM_LIMIT;
     }
 
+    // 另一申请线程已经扩区，交回调用方重新访问空闲区域链表。
+    if (get_cur_area_num() != observed_count)
+    {
+      return 0;
+    }
+
+    shmem_area_info *area = nullptr;
+    int32 rc;
+    // 映射中的系统调用可能响应线程取消；此时也要释放扩区锁。
+    pthread_cleanup_push([](void *arg)
+                         { static_cast<cmutex *>(arg)->unlock(); }, &map_lock);
+    rc = map_area(area, observed_count, set_used);
+    pthread_cleanup_pop(0);
+    if (unlikely(rc < 0))
+    {
+      return rc;
+    }
+    o_area = area;
+    atomic_store_ptr(&area_mems[observed_count], area);
+    return 1;
+  }
+
+  void shm_block_pool::add_new_area(shmem_area_info *area)
+  {
     area0->mlock.lock();
-    area0->state = 0;
-    area0->first_free = -1;
-    int32 tarea_num = atomic_load32(&(area0->area_num));
-    // 修复：area_num 超出 area_mems.size() 时 area_mems[i] OOB 读。
-    // if (tarea_num > (int32)area_mems.size())
-    //{
-    //  tarea_num = (int32)area_mems.size();
-    //}
-    for (int32 i = 1; i < tarea_num; i++)
-    {
-      shmem_area_info *tpa = area_mems[i];
-      tpa->state = 0;
-    }
-    free_area = NULL;
-    shm_exist = 1;
+    int8 id = area->area_id;
+    // 计数发布后，重启会按编号挂接新区；链表和本进程的映射表都可重建。
+    __atomic_store_n(&area0->area_num, id + 1, __ATOMIC_RELEASE);
+    add_area_list_locked(area);
     area0->mlock.unlock();
-    map_lock.unlock();
   }
-  /**
-   * @brief 重建共享内存池
-   *
-   * @return 成功返回0，失败返回错误码
-   */
-  int32 shm_block_pool::rebuild()
+
+  shm_block_pool::shmem_smblock_page *shm_block_pool::small_page(shm_data_addr &addr)
   {
-    int32 ret = 0;
-    map_lock.lock();
-    if (NULL == area0)
+    shm_data_addr local;
+    shm_addr_set(local, addr);
+    if (local.page_id < 0 || local.page_id >= area_page_num)
+      return nullptr;
+    shmem_area_info *area = addr2area(local.area_id);
+    if (!area)
+      return nullptr;
+    int64 offset = int64(local.page_id) << page_size_bits;
+    shmem_smblock_page *page = reinterpret_cast<shmem_smblock_page *>(
+        reinterpret_cast<char *>(area) + area->page_start_off + offset);
+    return valid_small_page(page, local) ? page : nullptr;
+  }
+
+  int32 shm_block_pool::take_pages(char *&o_mem, shm_data_addr &o_addr, int32 count)
+  {
+    if (count == 1)
+      return take_page(o_mem, o_addr);
+
+    o_mem = nullptr;
+    if (unlikely(!area0 || !is_write))
+      return LBERR_OBJ_STATE_LIMIT;
+    if (unlikely(count < 1 || count > area_page_num))
+      return LBERR_ARGV_WRONG;
+
+    if (unlikely(count == area_page_num))
     {
-      ret = init_mem();
-      map_lock.unlock();
-      return ret;
-    }
-    if (is_write == 0)
-    {
-      int32 tarea_num = atomic_load32(&(area0->area_num));
-      for (int32 i = 0; i < tarea_num; i++)
+      // 整区申请优先复用空闲链上全空区域，为此单独遍历一次；找不到再扩新区。
+      area0->mlock.lock();
+      shmem_area_info *prev_area = nullptr;
+      for (shmem_area_info *area = free_area; nullptr != area;)
       {
-        shmem_area_info *tpa = area_mems[i];
-        if (NULL == tpa)
+        shmem_area_info *next_area = area->next_free_area >= 0
+                                         ? atomic_load_ptr(&area_mems[area->next_free_area])
+                                         : nullptr;
+        // 全空区域整区取走（含区域 0：全局账在区域头前的独立字段，整取只动页账）；
+        // 配对的整区归还为持锁原地重置页账，不重写区域头。
+        if (area->free_page_pos == 0)
         {
-          alloc_area(tpa, i);
+          // 摘链整取：空闲编号一次取尽，页标识全置已分配，业务地址从该区第 0 页起。
+          if (likely(nullptr != prev_area))
+            prev_area->next_free_area = area->next_free_area;
+          else
+          {
+            area0->first_free_area = area->next_free_area;
+            free_area = next_area;
+          }
+          area->next_free_area = -1;
+          area->free_page_pos = area->total_page_num;
+          atomic_write_fence();
+          std::memset(shm_calc_mem::byte_start(area, area->bytemap_off), 1,
+                      area->total_page_num * sizeof(int8));
+          o_mem = reinterpret_cast<char *>(area) + area->page_start_off;
+          shm_addr_set(o_addr, area->area_id, 0);
+          area0->mlock.unlock();
+          return 0;
         }
+        prev_area = area;
+        area = next_area;
+      }
+      area0->mlock.unlock();
+
+      shmem_area_info *new_area = nullptr;
+      map_lock.lock();
+      int8 observed_count = get_cur_area_num();
+      int32 rc = expand_area_locked(new_area, observed_count, true);
+      if (likely(rc == 1))
+      {
+        area0->mlock.lock();
+        int8 id = new_area->area_id;
+        __atomic_store_n(&area0->area_num, id + 1, __ATOMIC_RELEASE);
+        area0->mlock.unlock();
+        shm_data_addr taddr;
+        taddr.block_id = -1;
+        taddr.data_id = -1;
+        taddr.area_id = id;
+        taddr.page_id = 0;
+        o_mem = reinterpret_cast<char *>(new_area) + new_area->page_start_off;
+        shm_addr_set(o_addr, taddr);
+        rc = 0;
+      }
+      else if (rc == 0)
+      {
+        rc = LBERR_OBJ_HAVE_EXIST;
       }
       map_lock.unlock();
+      return rc;
+    }
+
+    // 慢操作，适合程序启动时申请连续的固定资源。一次连续申请只占一个区域。
+    for (;;)
+    {
+      area0->mlock.lock();
+      drop_full_area_head_locked();
+      shmem_area_info *area = free_area;
+      while (nullptr != area)
+      {
+        // 连续段可以恰好够用，但后续区域的空闲总数必须比申请数多至少一页。
+        int32 free_pages = area->total_page_num - area->free_page_pos;
+        if (free_pages > count || (area == free_area && free_pages == count))
+        {
+          int8 *used = shm_calc_mem::byte_start(area, area->bytemap_off);
+          int32 i_get = shm_calc_mem::byte_take_from_end(used, area->total_page_num, count);
+          if (i_get >= 0)
+          {
+            // core 在此，故障恢复这些页丢失无法使用，设计允许这样
+            shm_calc_mem::byte_rebuild_free(used, area->free_pages,
+                                            area->free_page_pos,
+                                            area->total_page_num);
+
+            int64 offset = int64(i_get) << page_size_bits;
+            o_mem = reinterpret_cast<char *>(area) + area->page_start_off + offset;
+            shm_addr_set(o_addr, area->area_id, i_get);
+            area0->mlock.unlock();
+            return 0;
+          }
+        }
+        if (area->next_free_area >= 0)
+          area = atomic_load_ptr(&area_mems[area->next_free_area]);
+        else
+          area = nullptr;
+      }
+      int8 observed_count = get_cur_area_num();
+      area0->mlock.unlock();
+
+      shmem_area_info *new_area = nullptr;
+      map_lock.lock();
+      int32 rc = expand_area_locked(new_area, observed_count, false);
+      if (likely(rc == 1))
+      {
+        add_new_area(new_area);
+      }
+      map_lock.unlock();
+      if (unlikely(rc < 0))
+      {
+        return rc;
+      }
+    }
+  }
+  int32 shm_calc_mem::byte_take_from_end(int8 *bytes, int32 total, int32 need_num)
+  {
+    int32 n_get = 0;
+    int32 i = total - 1;
+    for (; i >= 0; i--)
+    {
+      n_get = bytes[i] == 0 ? n_get + 1 : 0;
+      if (n_get == need_num)
+      {
+        std::memset(bytes + i, 1, need_num);
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  int32 shm_block_pool::release_pages(shm_data_addr &addr, int32 count)
+  {
+    if (count == 1)
+      return release_page(addr);
+
+    if (unlikely(!area0 || !is_write))
+      return LBERR_OBJ_STATE_LIMIT;
+
+    shm_data_addr start;
+    shm_addr_set(start, addr);
+    if (unlikely(count < 1 || uint32(start.area_id) >= uint32(get_cur_area_num()) ||
+                 start.page_id < 0 || start.page_id > area_page_num - count))
+      return LBERR_ARGV_WRONG;
+    shmem_area_info *area = atomic_load_ptr(&area_mems[start.area_id]);
+    if (unlikely(!area))
+      return LBERR_ARGV_WRONG;
+
+    // 整段先核实：范围内任一页未占用即拒绝，不清任何标识。
+    int8 *used = shm_calc_mem::byte_start(area, area->bytemap_off);
+    for (int32 i = 0; i < count; ++i)
+    {
+      if (unlikely(used[start.page_id + i] != 1))
+        return LBERR_OBJ_STATE_LIMIT;
+    }
+
+    if (unlikely(count == area_page_num))
+    {
+      // 整区归还是持锁原地重置页账：只清页标识、重建空闲页数组并接回空闲区域链，
+      // 不重写区域头——区域 0 的全局账（登记数、分配锁、两条链头）原样保留。
+      area0->mlock.lock();
+      std::memset(used, 0, area->total_page_num * sizeof(int8));
+      atomic_write_fence();
+      area->free_page_pos = 0;
+      for (int32 i = 0; i < area->total_page_num; ++i)
+        area->free_pages[i] = i;
+      add_area_list_locked(area);
+      area0->mlock.unlock();
       return 0;
     }
 
     area0->mlock.lock();
-    area0->state = 0;
-    area0->first_free = -1;
-    area0->next_free = -1;
-
-    int32 tarea_num = atomic_load32(&(area0->area_num));
-    // P1-4: 倒序遍历 + add_area_list 让先申请的 area 排在 first_free 链表头（优先使用）。
-    // 但旧版循环 i 走到 0 时 init_area(area0, 0) 会把 area0->first_free/area_num 重置为
-    // -1/0，把前面 i=N-1..1 的 add_area_list 全部作废，导致除 area0 外所有区域泄漏。
-    // 修复：把 i=0 (area0) 移出循环，单独 init + add，确保 area0 始终是链表头。
-    for (int32 i = tarea_num - 1; i >= 1; i--)
+    if (unlikely(area->free_page_pos > area->total_page_num ||
+                 area->free_page_pos <= 0))
     {
-      shmem_area_info *tpa = area_mems[i];
-      init_area(tpa, (int16)(i & 0xffff));
-      if (tpa->free_block != -1)
+      area0->mlock.unlock();
+      return LBERR_OBJ_STATE_LIMIT;
+    }
+
+    // 先清除使用标识，再加入空闲数组，再设置数组位置
+    std::memset(used + start.page_id, 0, count);
+    atomic_write_fence();
+    // core 在此，故障恢复这些页丢失无法使用，设计允许这样
+    if (likely(area->free_page_pos > count))
+    {
+      bool was_full = area->free_page_pos == area->total_page_num;
+      shm_calc_mem::free_seq_back(area->free_pages, area->free_page_pos,
+                                  start.page_id, count);
+      if (was_full)
+        add_area_list_locked(area);
+    }
+    else if (area->free_page_pos == count)
+    {
+      std::memset(used, 0, area->total_page_num);
+      area->free_page_pos = 0;
+      for (int32 i = 0; i < area->total_page_num; ++i)
       {
-        add_area_list(tpa);
+        area->free_pages[i] = i;
       }
     }
-    init_area(area0, 0);
-    if (area0->free_block != -1)
+    else
     {
-      add_area_list(area0);
+      shm_calc_mem::byte_rebuild_free(used, area->free_pages,
+                                      area->free_page_pos,
+                                      area->total_page_num);
     }
-    // 修正 free_area 指向 first_free 链表的第一个有效节点（按"先申请优先"应指向 area0）
-    free_area = (area0->first_free >= 0) ? area_mems[area0->first_free] : area0;
-    shm_exist = 0;
-
     area0->mlock.unlock();
-    map_lock.unlock();
     return 0;
   }
 
-  /**
-   * @brief 恢复共享内存数据
-   *
-   * @param pfunc 恢复接口指针
-   */
-  void shm_block_pool::recover(shmem_pool_recover *pfunc)
+  int32 shm_block_pool::take_smblocks(char *&o_mem, shm_data_addr &o_addr,
+                                      int32 count)
   {
-    map_lock.lock();
+    if (count == 1)
+      return take_smblock(o_mem, o_addr);
 
-    if (shm_exist == 0)
+    o_mem = nullptr;
+    if (unlikely(!area0 || !is_write))
+      return LBERR_OBJ_STATE_LIMIT;
+    if (unlikely(count < 1 || count > page_smblock_num))
+      return LBERR_ARGV_WRONG;
+
+    if (unlikely(count == page_smblock_num))
     {
-      map_lock.unlock();
-      return;
+      // 整页小块优先复用小块页链上完全空闲的页（整块归还留在链头的），
+      // 为此单独遍历一次小块页链；找不到走普通取页。整页取用的页挂回链头暂满。
+      char *tpmem = nullptr;
+      shm_data_addr tpaddr;
+      area0->mlock.lock();
+      shmem_smblock_page *prev_page = nullptr;
+      for (shmem_smblock_page *page = free_small_page; nullptr != page;)
+      {
+        shmem_smblock_page *next_page = small_page(page->next_free);
+        if (page->free_block_pos == 0)
+        {
+          // 先摘链再整页标记已分配，最后挂回链头暂满；单块归还能按链找到本页。
+          if (likely(nullptr != prev_page))
+            shm_addr_set(prev_page->next_free, page->next_free);
+          else
+          {
+            shm_addr_set(area0->small_block_page, page->next_free);
+            free_small_page = next_page;
+          }
+          shm_addr_set(tpaddr, page->addr);
+          init_small_page(page, tpaddr, true);
+          tpmem = reinterpret_cast<char *>(page);
+          o_mem = tpmem + page->block_start_off;
+          shm_addr_set(o_addr, tpaddr, static_cast<int16>(0), -1);
+          area0->mlock.unlock();
+          return 0;
+        }
+        prev_page = page;
+        page = next_page;
+      }
+      area0->mlock.unlock();
+
+      int32 rc = take_page(tpmem, tpaddr);
+      if (unlikely(rc < 0))
+      {
+        return rc;
+      }
+      shmem_smblock_page *new_page = reinterpret_cast<shmem_smblock_page *>(tpmem);
+      init_small_page(new_page, tpaddr, true);
+      o_mem = tpmem + new_page->block_start_off;
+      shm_addr_set(o_addr, tpaddr, static_cast<int16>(0), -1);
+      return 0;
     }
 
-    if (is_write == 0)
+    // 为快速获取，只看小块页空闲的前两个页是否满足，都不满足，直接申请新页,但不扩内存.
+    // 申请不到，则继续再看两页，直到末尾，才扩充区域
+    shmem_smblock_page *last_page = nullptr;
+    shmem_smblock_page *prev_page = nullptr;
+    for (;;)
     {
+      shmem_smblock_page *page;
+      area0->mlock.lock();
+      if (nullptr == last_page)
+      {
+        drop_full_small_head_locked();
+        page = free_small_page;
+        prev_page = nullptr;
+      }
+      else
+      {
+        page = last_page;
+      }
+
+      for (int i = 0; nullptr != page && i < 2; ++i)
+      {
+        int32 free_num = page->total_block_num - page->free_block_pos;
+        if (free_num >= count)
+        {
+          int8 *used = shm_calc_mem::byte_start(page, page->bytemap_off);
+          int32 i_get = shm_calc_mem::byte_take_from_end(used, page->total_block_num, count);
+          if (i_get >= 0)
+          {
+            // core 在此，故障恢复这些页丢失无法使用，设计允许这样
+            shm_calc_mem::byte_rebuild_free(used, page->free_blocks,
+                                            page->free_block_pos,
+                                            page->total_block_num);
+            // 恰好取尽的非头页满页摘链，链头暂满留给下次申请摘除。
+            if (page->free_block_pos == page->total_block_num &&
+                likely(nullptr != prev_page))
+            {
+              shm_addr_set(prev_page->next_free, page->next_free);
+              shm_addr_init(page->next_free);
+            }
+
+            int32 offset = i_get * shm_smblock_size;
+            o_mem = reinterpret_cast<char *>(page) + page->block_start_off + offset;
+            shm_addr_set(o_addr, page->addr, static_cast<int16>(i_get), -1);
+            area0->mlock.unlock();
+            return 0;
+          }
+        }
+        prev_page = page;
+        page = small_page(page->next_free);
+        last_page = page;
+      }
+
+      // 查链和尝试取新页不放锁，另一线程不能在两者之间拿走最后一页。
+      page = take_small_page_locked();
+      if (likely(nullptr != page))
+      {
+        // 初始的空闲块编号和槽位一一对应，直接取。
+        // 先删空闲数组，再设置使用标识
+        page->free_block_pos = count;
+        atomic_write_fence();
+        std::memset(shm_calc_mem::byte_start(page, page->bytemap_off), 1, count);
+        o_mem = reinterpret_cast<char *>(page) + page->block_start_off;
+        shm_addr_set(o_addr, page->addr, static_cast<int16>(0), 0);
+        area0->mlock.unlock();
+        return 0;
+      }
+      else if (nullptr != last_page)
+      {
+        // 不扩充区域，没申请到页，但没到末尾，继续
+        area0->mlock.unlock();
+        // pthread_yield();
+        continue;
+      }
+
+      int8 observed_count = get_cur_area_num();
+      area0->mlock.unlock();
+
+      shmem_area_info *new_area = nullptr;
+      map_lock.lock();
+      int32 rc = expand_area_locked(new_area, observed_count, false);
+      if (likely(rc == 1))
+      {
+        add_new_area(new_area);
+      }
       map_lock.unlock();
-      return;
+      if (unlikely(rc < 0))
+      {
+        return rc;
+      }
+    }
+  }
+
+  int32 shm_block_pool::release_smblocks(shm_data_addr &addr, int32 count)
+  {
+    if (count == 1)
+      return release_smblock(addr);
+
+    if (unlikely(!area0 || !is_write))
+      return LBERR_OBJ_STATE_LIMIT;
+
+    shm_data_addr start;
+    shm_addr_set(start, addr);
+    if (count < 1 || uint32(start.area_id) >= uint32(get_cur_area_num()) ||
+        start.block_id < 0 || start.block_id > page_smblock_num - count)
+      return LBERR_ARGV_WRONG;
+    shmem_area_info *area = atomic_load_ptr(&area_mems[start.area_id]);
+    if (unlikely(!area))
+      return LBERR_ARGV_WRONG;
+    shmem_smblock_page *page = small_page(area, start);
+    if (unlikely(!page))
+      return LBERR_ARGV_WRONG;
+
+    // 整段先核实：范围内任一块未占用即拒绝，不清任何标识。
+    int8 *used = shm_calc_mem::byte_start(page, page->bytemap_off);
+    for (int32 i = 0; i < count; ++i)
+    {
+      if (unlikely(used[start.block_id + i] != 1))
+        return LBERR_OBJ_STATE_LIMIT;
     }
 
-    recove_data(pfunc);
+    if (unlikely(count == page_smblock_num))
+    {
+      // 整个区域
+      start.block_id = -1;
+      start.data_id = -1;
+      area0->mlock.lock();
+      init_small_page(page, start, false);
+      link_small_page_locked(page);
+      area0->mlock.unlock();
+      return 0;
+    }
 
     area0->mlock.lock();
-    area0->first_free = -1;
-    area0->next_free = -1;
-
-    int32 tarea_num = atomic_load32(&(area0->area_num));
-    // P1-4: 与 rebuild() 同问题——i=0 (area0) 时 recove_area(area0, 0) 不会重置 first_free/area_num，
-    // 但 area0 自己仍会被 add_area_list 处理。为保持"先申请优先"的链表头语义，
-    // 显式把 area0 移到循环外处理（先 i=N-1..1 倒序遍历，area0 最后单独 add）。
-    for (int32 i = tarea_num - 1; i >= 1; i--)
+    if (unlikely(page->free_block_pos > page->total_block_num ||
+                 page->free_block_pos <= 0))
     {
-      shmem_area_info *tpa = area_mems[i];
-      tpa->next_free = -1;
-      recove_area(tpa, i);
-      if (tpa->free_block != -1)
-      {
-        add_area_list(tpa);
-      }
-    }
-    area0->next_free = -1;
-    recove_area(area0, 0);
-    if (area0->free_block != -1)
-    {
-      add_area_list(area0);
-    }
-    // 修正 free_area 指向 first_free 链表的第一个有效节点
-    {
-      int32 th = area0->first_free;
-      free_area = (th >= 0) ? area_mems[th] : area0;
+      area0->mlock.unlock();
+      return LBERR_OBJ_STATE_LIMIT;
     }
 
+    // 先清除使用标识，再加入空闲数组，再设置数组位置
+    std::memset(used + start.block_id, 0, count);
+    atomic_write_fence();
+    // core 在此，故障恢复这些页丢失无法使用，设计允许这样
+    if (likely(page->free_block_pos > count))
+    {
+      bool was_full = page->free_block_pos == page->total_block_num;
+      shm_calc_mem::free_seq_back(page->free_blocks, page->free_block_pos,
+                                  start.block_id, count);
+      if (was_full)
+        link_small_page_locked(page);
+    }
+    else if (page->free_block_pos == count)
+    {
+      bool was_full = page->free_block_pos == page->total_block_num;
+      std::memset(used, 0, page->total_block_num);
+      page->free_block_pos = 0;
+      // 原在链上的页（未满）原地留链；原为满页（只可能在链头或链外）接回链头，
+      // 否则整批清空后滞留链外，空闲块再不可用。接链头不产生双引用。
+      if (was_full)
+        link_small_page_locked(page);
+    }
+    else
+    {
+      shm_calc_mem::byte_rebuild_free(used, page->free_blocks,
+                                      page->free_block_pos,
+                                      page->total_block_num);
+    }
     area0->mlock.unlock();
-
-    // recove_data(pfunc);
-    map_lock.unlock();
+    return 0;
   }
-  /**
-   * @brief 恢复数据
-   *
-   * @param pfunc 恢复接口指针
-   */
-  void shm_block_pool::recove_data(shmem_pool_recover *pfunc)
+
+  int32 shm_block_pool::init(const char *prev_name, int64 tarea_size, int32 tpage_size,
+                             int8 max_areas, bool is_writer)
   {
-    if (NULL == pfunc)
-      return;
+    if (!prev_name || !*prev_name ||
+        std::strlen(prev_name) > sizeof(shm_name) - 1)
+      return LBERR_ARGV_WRONG;
+    if (tarea_size <= 0 ||
+        tpage_size < shm_page_min_size ||
+        tpage_size > shm_page_max_size ||
+        (tpage_size & (tpage_size - 1)) != 0 ||
+        max_areas < 1 || max_areas > shm_area_max_num) // 上限 127 由 int8 类型本身保证
+      return LBERR_ARGV_WRONG;
 
-    int32 tarea_num = atomic_load32(&(area0->area_num));
-    for (int32 i = 0; i < tarea_num; i++)
+    int32 tsmblock_num = 0;
+    int32 tpage_num = 0;
+    int32 rc = shm_calc_mem::calc_iterm_num(tpage_size, sizeof(shmem_smblock_page),
+                                            shm_smblock_size, sizeof(int16), tsmblock_num);
+    if (rc < 0)
+      return rc;
+    rc = shm_calc_mem::calc_iterm_num(tarea_size, sizeof(shmem_area_info),
+                                      tpage_size, sizeof(int32), tpage_num);
+    if (rc)
+      return rc;
+
+    clock_guard<cmutex> mapping_guard(map_lock);
+    if (area0)
+      return LBERR_OBJ_STATE_LIMIT;
+
+    area0 = nullptr;
+    free_area = nullptr;
+    is_write = is_writer;
+    shm_exist = false;
+    max_area_num = max_areas;
+    page_smblock_num = tsmblock_num;
+    free_small_page = nullptr;
+    for (int32 i = 0; i < shm_area_max_num; ++i)
     {
-      shmem_area_info *tpa = area_mems[i];
-      char *tpbf = ((char *)(tpa)) + sizeof(shmem_area_info);
-      for (int32 j = 0; j < tpa->all_block_num; j++)
+      area_mems[i] = nullptr;
+    }
+    area_page_num = tpage_num;
+    page_size_bits = __builtin_ctz(static_cast<uint32>(tpage_size));
+    area_size = tarea_size;
+    std::memset(shm_name, 0, sizeof(shm_name) - 1);
+    std::strncpy(shm_name, prev_name, sizeof(shm_name) - 1);
+
+    shmem_area_info *tfirst_area = nullptr;
+    rc = map_area(tfirst_area, 0, false);
+    if (rc < 0)
+    {
+      close_locked();
+      return rc;
+    }
+    atomic_store_ptr(&area_mems[0], tfirst_area);
+    shm_exist = (rc == 1);
+    // 恢复以首区域为分配锁和链表头载体，先发布；失败路径由 close_locked 清回。
+    atomic_store_ptr(&area0, tfirst_area);
+
+    int8 tcur_area_num = __atomic_load_n(&tfirst_area->area_num, __ATOMIC_ACQUIRE);
+    if (tcur_area_num < 1 || tcur_area_num > max_area_num)
+    {
+      close_locked();
+      return LBERR_ATTR_SET_FAIL;
+    }
+    // 写端恢复需要所有已登记区域；读端仅映射区域 0，其他区域按地址挂接。
+    if (is_write)
+    {
+      for (int8 id = 1; id < tcur_area_num; ++id)
       {
-        shmem_block_info *tpb = (shmem_block_info *)(tpbf + (j * block_size));
-        if (tpb->data_type == 0 || tpb->flag < 2)
-          continue;
-        recove_block_data(pfunc, tpb);
+        shmem_area_info *tarea = nullptr;
+        rc = map_area(tarea, id, false);
+        if (rc < 0)
+        {
+          close_locked();
+          return rc;
+        }
+        atomic_store_ptr(&area_mems[id], tarea);
+      }
+
+      // init 要求唯一写者且尚无本进程使用线程，可清除故障遗留的区域锁。
+      tfirst_area->mlock.init();
+      tfirst_area->mlock.lock();
+      rc = recover_locked();
+      tfirst_area->mlock.unlock();
+      if (rc < 0)
+      {
+        close_locked();
+        return rc;
       }
     }
+    return 0;
   }
-  /**
-   * @brief 恢复块数据
-   *
-   * @param pfunc 恢复接口指针
-   * @param tpb 块指针
-   */
-  void shm_block_pool::recove_block_data(shmem_pool_recover *pfunc, shmem_block_info *tpb)
+
+  shm_block_pool::shm_block_pool()
+      : area0(nullptr), free_area(nullptr), is_write(false),
+        shm_exist(false), max_area_num(0),
+        page_smblock_num(0), free_small_page(nullptr),
+        area_mems{}, area_page_num(0),
+        page_size_bits(0), area_size(0), shm_name{}
   {
-    // 使用动态内存分配避免栈溢出
-    std::vector<int16> tused_pos(tpb->data_num, 0);
-
-    shm_data_addr taddr;
-    char *pdata = ((char *)(tpb)) + tpb->head_size;
-
-    for (int16 i = tpb->first_pos; i < tpb->data_num; i++)
-    {
-      int16 tid = tpb->data_free_pos[i];
-      if (tid >= 0 && tid < tpb->data_num)
-      {
-        tused_pos[tid] = 1;
-      }
-    }
-
-    for (int16 i = 0; i < tpb->data_num; i++)
-    {
-      if (tused_pos[i] == 1)
-        continue;
-      taddr.area_id = tpb->area_id;
-      taddr.data_id = i;
-      taddr.block_id = tpb->block_id;
-      if (pfunc->recover_data(taddr, (pdata + i * tpb->data_size), tpb->data_size, tpb->data_type))
-      {
-        continue;
-      }
-
-      if (is_write != 0)
-      {
-        back_data(tpb, i);
-      }
-    }
   }
 
-} // namespace lb_common
+  shm_block_pool::~shm_block_pool()
+  {
+    close();
+  }
+
+  int32 shm_block_pool::recover_locked()
+  {
+    int64 steps = int64(get_cur_area_num()) * area_page_num;
+    shm_data_addr addr;
+    shm_addr_set(addr, area0->small_block_page);
+    shm_data_addr *prev_addr = &(area0->small_block_page);
+    while (true)
+    {
+      if (!shm_addr_page_valid(addr))
+      {
+        // 要么链表末尾，要么链表断连,断连丢弃后续
+        shm_addr_init(*prev_addr);
+        break;
+      }
+      if (unlikely(steps-- == 0))
+      {
+        // 走完全池页数仍未见链尾，链已成环，直接丢弃所有。
+        shm_addr_init(area0->small_block_page);
+        break;
+      }
+      shmem_area_info *area = addr2area(addr.area_id);
+      if (nullptr == area)
+      {
+        // 有效地址，而区域不在，数据被损坏,断连丢弃后续
+        shm_addr_init(*prev_addr);
+        break;
+      }
+      shmem_smblock_page *page = small_page(area, addr);
+      if (unlikely(nullptr == page))
+      {
+        // 有效地址，而页不在，数据被损坏,断连丢弃后续
+        shm_addr_init(*prev_addr);
+        break;
+      }
+      int8 *area_used = shm_calc_mem::byte_get(area, area->bytemap_off, addr.page_id);
+      *area_used = 1;
+
+      // 后继地址先留存，本页怎么改都不丢未处理页的去路。
+      shm_data_addr succ;
+      shm_addr_set(succ, page->next_free);
+
+      // 偏移按固定布局写回标准值（可重置不检查），再按块标识重算本页空闲块账。
+      page->bytemap_off = shm_calc_mem::calc_byte_off(sizeof(shmem_smblock_page),
+                                                      page_smblock_num, sizeof(int16));
+      page->block_start_off = shm_calc_mem::calc_data_off(sizeof(shmem_smblock_page),
+                                                          page_smblock_num, sizeof(int16),
+                                                          shm_smblock_size);
+
+      // 依据使用标识数组重建空闲数组
+      shm_calc_mem::byte_rebuild_free(shm_calc_mem::byte_start(page, page->bytemap_off),
+                                      page->free_blocks, page->free_block_pos,
+                                      page->total_block_num);
+
+      // 只留尚有空闲块的页：满页无论是否链头一律摘链（首次归还时按满页接回），
+      // 全空页摘链并清区域页标识还给区域——与遍历开头的强制置 1 配对，
+      // 页离链时区域账回到真值。
+      if (page->free_block_pos > 0 &&
+          page->free_block_pos < page->total_block_num)
+      {
+        prev_addr = &page->next_free;
+      }
+      else
+      {
+        shm_addr_set(*prev_addr, succ);
+        shm_addr_init(page->next_free);
+        if (page->free_block_pos == 0)
+        {
+          *area_used = 0;
+        }
+      }
+      shm_addr_set(addr, succ);
+    }
+    free_small_page = small_page(area0->small_block_page);
+
+    // 区域层只认页标识：空闲页数组与空闲计数逐区重算，空闲区域链从零接回。
+    // 编号从大到小入链，链头是编号最小的有空闲区域。
+    area0->first_free_area = -1;
+    free_area = nullptr;
+    for (int8 id = get_cur_area_num(); id-- > 0;)
+    {
+      shmem_area_info *area = atomic_load_ptr(&area_mems[id]);
+      shm_calc_mem::byte_rebuild_free(shm_calc_mem::byte_start(area, area->bytemap_off),
+                                      area->free_pages, area->free_page_pos,
+                                      area->total_page_num);
+      area->next_free_area = -1;
+      if (area->free_page_pos < area->total_page_num)
+        add_area_list_locked(area);
+    }
+    return 0;
+  }
+
+  int32 shm_block_pool::rebuild()
+  {
+    if (!area0 || !is_write)
+      return LBERR_OBJ_STATE_LIMIT;
+    clock_guard<cmutex> mapping_guard(map_lock);
+    clock_guard<atomic_lock> allocation_guard(area0->mlock);
+    shm_addr_init(area0->small_block_page);
+    free_small_page = nullptr;
+    area0->first_free_area = -1;
+    free_area = nullptr;
+    int32 count = __atomic_load_n(&area0->area_num, __ATOMIC_ACQUIRE);
+    for (int32 id = count; id-- > 0;)
+    {
+      shmem_area_info *area = atomic_load_ptr(&area_mems[id]);
+      // 丢弃全部分配记录：标识字节清零，空闲数组回到初始状态。
+      std::memset(shm_calc_mem::byte_start(area, area->bytemap_off), 0, area->total_page_num);
+      for (int32 i = 0; i < area->total_page_num; ++i)
+        area->free_pages[i] = i;
+      area->free_page_pos = 0;
+      add_area_list_locked(area);
+    }
+    return 0;
+  }
+
+  void shm_block_pool::close_locked()
+  {
+    for (shmem_area_info *&slot : area_mems)
+    {
+      shmem_area_info *area = atomic_load_ptr(&slot);
+      atomic_store_ptr(&slot, static_cast<shmem_area_info *>(nullptr));
+      if (area)
+        comm_utils::unmap_shm(area, area_size);
+    }
+    area0 = nullptr;
+    free_area = nullptr;
+    free_small_page = nullptr;
+    area_page_num = 0;
+    page_smblock_num = 0;
+    shm_exist = false;
+  }
+
+  void shm_block_pool::close()
+  {
+    clock_guard<cmutex> mapping_guard(map_lock);
+    close_locked();
+  }
+}

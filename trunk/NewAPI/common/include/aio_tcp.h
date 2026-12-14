@@ -34,8 +34,8 @@ namespace lb_common
    * 支持多种缓存类型，提供高效的TCP连接管理和数据传输。
    *
    * @tparam B 缓存类型，由RC 决定，如果RC为aio_recv_buf，则B为char;
-   * 如果RC为aio_recv_pool，则B为fix_pool; 如果RC为aio_recv_que，则B为
-   * que_swr_buf
+   * 如果RC为aio_recv_pool，则B为pool_fixed; 如果RC为aio_recv_que，则B为
+   * que_seq_buf
    * @tparam RC 接收缓存类型
    */
   template <class B, class RC>
@@ -134,7 +134,8 @@ namespace lb_common
      *
      * @param[in] pmsg 消息缓冲区
      * @param[in] len 消息长度
-     * @return int32 成功返回发送字节数，失败返回错误码
+     * @return int32 成功返回发送字节数；0=EAGAIN 且未发出任何字节（非成功非错误）；
+     *         负数返回错误码
      */
     FORCE_INLINE int32 send_msg(char *pmsg, int32 len) { return ch.send_msg(pmsg, len); }
 
@@ -171,7 +172,7 @@ namespace lb_common
     /**
      * @brief 接收并调用回调处理消息
      *
-     * @return int32 >0 接收到数据并处理成功；=0 通道正常但无数据；<0
+     * @return int32 >0 接收到数据（含 deal_msg 返回 0 半包未处理）；=0 通道正常但无数据；<0
      * 数据处理错误或接收错误
      */
     int32 deal_recv()
@@ -195,11 +196,10 @@ namespace lb_common
         else if (dlen < 0)
         {
           f_ch->deal_ch_error(this, AIO_CHERR_TYPE_DEAL, dlen);
-          // deal_msg 出错表示消息流已乱，cmt_deal(dlen<0) 已丢弃全部残余数据（recvlen=0）。
-          //   1. recvlen 未定义（编译错误）
-          //   2. 对 aio_recv_pool：释放后 curbuf 仍指向已释放槽位 → 下次 recv_msg use-after-free
-          //   3. aio_recv_pool 旧槽位会被下次 recv_msg 复用（curbuf 不变），不泄漏
-          //   4. aio_recv_que 的旧队列位置泄漏应在 cmt_deal 内部处理（已修复）
+          // deal_msg 出错表示消息流已乱。cmt_deal(dlen<0) 的实际行为：
+          //   - aio_recv_buf / aio_recv_pool：仅置 recvlen=0（不释放槽位，curbuf
+          //     仍有效——无 UAF）；旧槽位由下次 recv_msg 复用，不泄漏
+          //   - aio_recv_que：把残余字节发布给读者（write_cmt，非丢弃）
           rlen = LBERR_OBJ_MOD_FAIL;
         }
       }
@@ -213,8 +213,8 @@ namespace lb_common
     /**
      * @brief 判断接收的消息是否存在未处理的
      *
-     * @return true 处理完成
-     * @return false 处理未完成
+     * @return 对 tcp_buf_ch / tcp_mtu_pool_ch 恒 true（缓存类真判定已被注释，
+     *         勿据此判断残留）；仅 tcp_que_ch（aio_recv_que）为真判定
      */
     FORCE_INLINE bool is_recv_complete() { return buf.is_complete(); }
 
@@ -567,6 +567,6 @@ namespace lb_common
   typedef aio_tcp<aio_mtu_pool, aio_recv_mtu_pool> tcp_mtu_pool_ch;
 
   /** @brief TCP队列通道类型 */
-  typedef aio_tcp<que_swr_buf, aio_recv_que> tcp_que_ch;
+  typedef aio_tcp<que_seq_buf, aio_recv_que> tcp_que_ch;
 
 } // namespace lb_common

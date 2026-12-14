@@ -30,7 +30,6 @@ namespace lb_api
       {config_name::send_poll_num, attr_type::int32_val},
       {config_name::recv_poll_num, attr_type::int32_val},
       {config_name::heartbeat_interval, attr_type::int32_val},
-      {config_name::max_reconnect_count, attr_type::int32_val},
       {config_name::speed_engine_cpu, attr_type::int32_val},
       {config_name::mgmt_engine_cpu, attr_type::int32_val},
       {config_name::callback_thread_cpu, attr_type::int32_val},
@@ -56,7 +55,7 @@ namespace lb_api
   api_config_impl::api_config_impl()
       : fast_counter_type_(counter_type::fixed_98), need_multi_cust_(0), market_type_(0),
         speed_link_type_(speed_link_type::socket_single), callback_mode_(callback_mode::direct), send_poll_num_(6),
-        recv_poll_num_(4), heartbeat_interval_(5), max_reconnect_count_(0), speed_engine_cpu_(-1), mgmt_engine_cpu_(-1),
+        recv_poll_num_(4), heartbeat_interval_(5), speed_engine_cpu_(-1), mgmt_engine_cpu_(-1),
         callback_thread_cpu_(-1), send_queue_size_mb_(2), callback_queue_size_mb_(8), callback_wait_ms_(100),
         multi_io_wait_ms_(1), agw_user_login_timeout_(10), counter98_mode_(0), log_queue_size_mb_(8), log_level_(1)
   {
@@ -174,10 +173,6 @@ namespace lb_api
       // 配置非法(<=0)时取默认值 5: 0 会静默禁用心跳与心跳超时检测(半开连接不可感知),
       // 负值会使 timerfd 设置失败导致 start 报错
       heartbeat_interval_ = (attr_val > 0) ? attr_val : 5;
-    }
-    else if (std::strcmp(attr_name, config_name::max_reconnect_count) == 0)
-    {
-      max_reconnect_count_ = attr_val;
     }
     else if (std::strcmp(attr_name, config_name::speed_engine_cpu) == 0)
     {
@@ -402,10 +397,6 @@ namespace lb_api
     else if (std::strcmp(attr_name, config_name::heartbeat_interval) == 0)
     {
       o_val = heartbeat_interval_;
-    }
-    else if (std::strcmp(attr_name, config_name::max_reconnect_count) == 0)
-    {
-      o_val = max_reconnect_count_;
     }
     else if (std::strcmp(attr_name, config_name::speed_engine_cpu) == 0)
     {
@@ -697,7 +688,6 @@ namespace lb_api
         config_name::send_poll_num,
         config_name::recv_poll_num,
         config_name::heartbeat_interval,
-        config_name::max_reconnect_count,
         config_name::speed_engine_cpu,
         config_name::mgmt_engine_cpu,
         config_name::callback_thread_cpu,

@@ -20,7 +20,9 @@ namespace lb_common {
 /**
  * @brief AIO接收缓存类
  * @details
- * 单线程接收，作为临时缓存只支持回调后提交消息长度,每个通道有独占缓存,在接收线程移除通道后的回调，关闭该缓存。
+ * 单线程接收，作为临时缓存只支持回调后提交消息长度。每个通道有独占缓存；
+ * 接收线程移除通道后的回调仅 reset_buf()（清 recvlen，close_buf 调用已被注释）
+ * ——缓存内存在析构或连接失败路径才释放。
  */
 class aio_recv_buf {
 protected:
@@ -56,7 +58,7 @@ public:
    * @return int32 返回值含义：
    *         - >0 : o_msg有效
    *         - =0 : o_msg无效
-   *         - <0 : 通道接收出错
+   *         - <0 : 出错（含通道接收错误，或缓存长度耗尽 LBERR_OBJ_NUM_LIMIT——非通道错误）
    */
   template <class CH> int32 recv_msg(CH &pch, aio_msg &o_msg) {
     int32 rlen = recvlen < onerecvlen ? (onerecvlen - recvlen) : (maxmsglen - recvlen);
@@ -118,8 +120,7 @@ public:
   /**
    * @brief 判断接收的消息是否存在未处理的
    *
-   * @return true 处理完成
-   * @return false 处理未完成
+   * @return 恒返回 true——真判定 (recvlen == 0) 已被注释，勿据此判断残留
    */
   FORCE_INLINE bool is_complete() const { return true; } //(recvlen == 0);}
 

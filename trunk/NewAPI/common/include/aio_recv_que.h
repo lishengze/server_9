@@ -5,15 +5,15 @@
  * @brief AIO接收队列操作类
  *
  * @details
- * 基于可共享的单写单读队列的AIO接收缓存实现，多通道单线程共享队列，私有该操作类。
+ * 基于可共享队列（que_seq_buf，接收线程按单写者使用其无后缀接口）的AIO
+ * 接收缓存实现，多通道单线程共享队列，私有该操作类。
  */
 
 #include "comm_aio.h"
 #include "comm_errno.h"
 #include "comm_sys.h"
-#include "que_swr_buf.h"
+#include "que_seq_buf.h"
 
-/* #include "que_mth_buf.h" */
 #include "mlock.h"
 #include "mutils.h"
 
@@ -41,7 +41,7 @@ namespace lb_common
     int32 bufflag;    /**< 缓存标志 */
     char *curbuf;     /**< 当前缓存指针 */
     int64 buf_pos;    /**< 缓存位置 */
-    que_swr_buf *mq;  /**< 单写单读队列指针 */
+    que_seq_buf *mq;  /**< 接收缓存队列指针（接收线程单写者使用） */
 
     /**
      * @brief 销毁接收队列
@@ -71,7 +71,7 @@ namespace lb_common
      * @return int32 返回值含义：
      *         - >0 : o_msg有效
      *         - =0 : o_msg无效
-     *         - <0 : 通道接收出错
+     *         - <0 : 出错（含通道接收错误，或缓存长度耗尽 LBERR_OBJ_NUM_LIMIT——非通道错误）
      */
     template <class CH>
     int32 recv_msg(CH &pch, aio_msg &o_msg)
@@ -256,10 +256,13 @@ namespace lb_common
       curbuf = NULL;
       buf_pos = 0;
 
-      int64 ts = que_swr_buf::need_buf_size(attr.buf_size);
-      int64 ts_que = sizeof(que_swr_buf);
+      // 私有块三段式布局：[队列操作类 | que_comm_head 描述头 | 环形缓冲区]
+      // （随队列重构：seq/ccw 系外部内存 init 须显式给描述头，见队列范式）
+      int64 ts_ring = que_seq_buf::need_buf_size(attr.buf_size);
+      int64 ts_que = sizeof(que_seq_buf);
       ts_que = ALIGN_UP(ts_que, CACHE_ALIGN_SIZE);
-      ts += ts_que;
+      int64 ts_head = ALIGN_UP((int64)sizeof(que_comm_head), CACHE_ALIGN_SIZE);
+      int64 ts = ts_que + ts_head + ts_ring;
 
       void *tpm = comm_utils::aligned_malloc(ts, CACHE_ALIGN_SIZE);
       if (NULL == tpm)
@@ -268,12 +271,15 @@ namespace lb_common
         return LBERR_MEM_ALLOC_FAIL;
       }
 
-      mq = reinterpret_cast<que_swr_buf *>(tpm);
+      mq = reinterpret_cast<que_seq_buf *>(tpm);
       char *tpc = static_cast<char *>(tpm);
-      tpc += ts_que;
+      que_comm_head *thd = reinterpret_cast<que_comm_head *>(tpc + ts_que);
+      char *tring = tpc + ts_que + ts_head;
 
-      // 时 mq 指向未初始化的内存，后续 recv_msg / cmt_deal 等调用即对空指针操作。
-      int32 iret = mq->init(tpc, ts - ts_que, 0, 0, 8);
+      // 注意：init 失败时下方已置 mq=NULL 并释放内存，后续 recv_msg / cmt_deal
+      // 不会对空指针操作（本防护已就位）。is_continue=0 全新建头；proc_flag=0
+      // 单进程私有队列（恢复两不收拾）。
+      int32 iret = mq->init(thd, tring, attr.buf_size, ts_ring, 0, 8);
       if (unlikely(iret != 0))
       {
         mq = NULL;
@@ -293,7 +299,7 @@ namespace lb_common
      * @param[in,out] attr AIO属性配置
      * @param[in] share_queue 共享的队列指针
      */
-    void init_buf(aio_attr &attr, que_swr_buf *share_queue)
+    void init_buf(aio_attr &attr, que_seq_buf *share_queue)
     {
       assert(NULL != share_queue);
       assert(attr.maxmsglen > 0 && attr.buf_size > 0);

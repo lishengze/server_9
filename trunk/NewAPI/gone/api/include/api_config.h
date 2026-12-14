@@ -65,7 +65,6 @@ namespace lb_api
     constexpr const char *send_poll_num = "send_poll_num";                   // int32   6             非必须
     constexpr const char *recv_poll_num = "recv_poll_num";                   // int32   4             非必须
     constexpr const char *heartbeat_interval = "heartbeat_interval";         // int32   5             非必须
-    constexpr const char *max_reconnect_count = "max_reconnect_count";       // int32   0(无限)       非必须
     constexpr const char *speed_engine_cpu = "speed_engine_cpu";             // int32   -1(不绑定)    非必须
     constexpr const char *mgmt_engine_cpu = "mgmt_engine_cpu";               // int32   -1(不绑定)    非必须
     constexpr const char *callback_thread_cpu = "callback_thread_cpu";       // int32   -1(不绑定)    非必须

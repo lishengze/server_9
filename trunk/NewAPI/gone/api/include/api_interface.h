@@ -76,6 +76,13 @@ namespace lb_api
     /// @return api_errno, LBAPI_OK=成功
     virtual int32_t order_cancel(const CancelReq &req) = 0;
 
+    /// 一户两地资金划转(发送到98柜台)
+    /// 98 柜台收到后与极速柜台交互, 两柜台交互完成后 98 返回应答, 经 on_fund_transfer_rsp 回调通知客户
+    /// 现实操作：向98柜台提交客户一户两地资金划转请求。
+    /// @param req  一户两地资金划转请求
+    /// @return api_errno, LBAPI_OK=已发起(结果通过 on_fund_transfer_rsp 回调通知)
+    virtual int32_t fund_transfer(const BTFundTransferReq &req) = 0;
+
     /// 客户委托查询(发送到98柜台)
     /// @param req  委托查询请求
     /// @return api_errno, LBAPI_OK=成功

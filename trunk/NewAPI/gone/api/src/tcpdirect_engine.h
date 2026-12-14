@@ -14,7 +14,7 @@
 #include "link_timer_op.h"
 #include "mlog.h"
 #include "mthread.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 #include "simple_thread.h"
 #include "tcpdir_link.h"
 
@@ -59,7 +59,7 @@ public:
   void close();
 
   /// 获取发送队列 (供柜台类 / api_impl 注入)
-  lb_common::que_mth_buf *get_queue() { return &send_queue_; }
+  lb_common::que_ccw_buf *get_queue() { return &send_queue_; }
 
   link_engine_outop *get_out_op() { return &link_outop_; }
 
@@ -84,7 +84,7 @@ protected:
 private:
   int32 send_poll_num_;                                                 ///< 发送轮询批量数 (从 cfg 拷贝)
   int32 recv_poll_num_;                                                 ///< 接收轮询批量数 (从 cfg 拷贝)
-  lb_common::que_mth_buf send_queue_;                                   ///< 发送队列 (柜台 / api_impl 共享)
+  lb_common::que_ccw_buf send_queue_;                                   ///< 发送队列 (柜台 / api_impl 共享)
   tcpdir_link<TFastCounter> link_;                                      ///< 极速交易链接 (stack 自包含)
   TFastCounter *counter_;                                               ///< 极速柜台指针 (init 阶段注入)
   lb_common::lb_log *log_;                                              ///< 日志指针

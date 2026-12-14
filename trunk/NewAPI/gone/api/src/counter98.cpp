@@ -26,7 +26,7 @@
 #include "matomic.h"
 #include "mlog.h"
 #include "mutils.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 
 // 类型实例化 (api_instance.cpp 通过模板调用本类, 此处仅做符号实例化)
 #include "fpga_counter_direct.h"
@@ -34,6 +34,8 @@
 #include "gw_counter_direct.h"
 
 #include <cstring>
+#include <cstdlib>
+#include <cerrno>
 #include <vector>
 #include <string>
 #include <unistd.h>
@@ -218,12 +220,12 @@ namespace lb_api
     mp::SerializeBuffer body_buf;
     if (msg.PushFields(body_buf, false) != mp::kSuccess)
     {
-      return LBAPI_ERR_BUILD_MSG;
+      return 0 - LBAPI_ERR_BUILD_MSG;
     }
     const int32 total = static_cast<int32>(sizeof(raw_agw_header) + body_buf.Size() + sizeof(uint32_t));
     if (o_buf == nullptr || total > buf_len)
     {
-      return LBAPI_ERR_MSG_LEN;
+      return 0 - LBAPI_ERR_MSG_LEN;
     }
     raw_agw_header hdr{};
     hdr.msg_type = msg.GetTypeID();
@@ -295,7 +297,7 @@ namespace lb_api
     //   API '1'/'5'/'6'/'7'（五档IOC/对手方最优/FAK/FOK）→ kMarket('1') 市价
     //      ⚠️ 语义收窄：98 无对应精细类型，只能按市价下发；对手方最优按市价成交可能偏离客户预期，
     //         若业务不接受该降级，需在 deal_order_req 中前置拒绝（当前未实现，属待确认项）。
-    //   default：保持原值透传（未识别类型），由柜台校验拒绝 → 回报 err 便于联调定位。
+    //   default：保持原值透传（未识别类型），由柜台校验拒绝 → 回报 err 便于联调定位
     switch (req.order_type)
     {
     case ORDER_TYPE_FIX:
@@ -325,7 +327,6 @@ namespace lb_api
 
   char counter98::api_order_side(uint8_t business_type, char side)
   {
-    // todo : 待确认，98 的委托方向和业务类型如何映射回 api 的委托方向字典
     // 说明（2026-11-11）：API 侧 ORDER_SIDE_* 已按 98 CTE AgwSide 41 值补齐（同名同值），
     //   因此"非折叠业务"的 side 直通即可；仅以下三类业务在 API 侧被折叠进 side，
     //   需由 (business_type, side) 反推为 API 侧别：
@@ -337,13 +338,17 @@ namespace lb_api
       return ORDER_SIDE_SUBSCRIPTION;
     if (business_type == AgwBusinessType::kCreditAuction)
     {
-      if (side == '1') return ORDER_SIDE_COLLATERAL_BUY;
-      if (side == '2') return ORDER_SIDE_COLLATERAL_SELL;
+      if (side == '1')
+        return ORDER_SIDE_COLLATERAL_BUY;
+      if (side == '2')
+        return ORDER_SIDE_COLLATERAL_SELL;
     }
     if (business_type == AgwBusinessType::kMarginTrading)
     {
-      if (side == '1') return ORDER_SIDE_MARGIN_BUY;
-      if (side == '2') return ORDER_SIDE_SHORT_SELL;
+      if (side == '1')
+        return ORDER_SIDE_MARGIN_BUY;
+      if (side == '2')
+        return ORDER_SIDE_SHORT_SELL;
     }
     return side;
   }
@@ -378,16 +383,39 @@ namespace lb_api
   // deal_order_req: 所有业务共用支持判定、会话查询及发送队列。
   int32 counter98::deal_order_req(const OrderReq &req)
   {
+    lb_common::lb_log_hand tlh(log_);
+    // send_pkt 封装: 出错打 error（acc/sec/side/px/qty/err/where），成功不打（req 3: 委托入口不打印）
+    auto log_send = [&](int32 r, const char *where) -> int32
+    {
+      if (r != LBAPI_OK)
+      {
+        error_log(tlh) << "98 deal_order_req send fail,op=deal_order,acc=" << req.fund_account_id.data()
+                       << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                       << ",side=" << static_cast<int>(req.side) << ",px=" << req.order_price
+                       << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                       << ",err=" << r << ",where=" << where << end_log;
+      }
+      return r;
+    };
+
     if (req.market_type == MARKET_TYPE_BSE)
     {
       if (market_type != MARKET_TYPE_SZ)
       {
+        error_log(tlh) << "98 deal_order_req unsupported,op=deal_order,acc=" << req.fund_account_id.data()
+                       << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                       << ",side=" << static_cast<int>(req.side) << ",err=" << LBAPI_ERR_UNSUPPORTED_OP
+                       << ",where=deal_order_req:bse-not-sz" << end_log;
         return LBAPI_ERR_UNSUPPORTED_OP;
       }
     }
     else if (req.market_type != market_type ||
              (req.market_type != MARKET_TYPE_SH && req.market_type != MARKET_TYPE_SZ))
     {
+      error_log(tlh) << "98 deal_order_req invalid param,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",err=" << LBAPI_ERR_INVALID_PARAM
+                     << ",where=deal_order_req:market-mismatch" << end_log;
       return LBAPI_ERR_INVALID_PARAM;
     }
 
@@ -395,33 +423,40 @@ namespace lb_api
     const int32 ret = check_req_precond(req.fund_account_id.data(), req.fund_account_id.size(), sess);
     if (ret != LBAPI_OK)
     {
+      error_log(tlh) << "98 deal_order_req precond fail,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",err=" << ret
+                     << ",where=deal_order_req:check_req_precond" << end_log;
       return ret;
     }
 
     using namespace lb_counter98;
     switch (req.side)
     {
-    case ORDER_SIDE_BUY: case ORDER_SIDE_SELL:
+    case ORDER_SIDE_BUY:
+    case ORDER_SIDE_SELL:
     {
       AgwMsgCashAuctionOrder msg;
       build_order_msg(req, sess, msg, AgwBusinessType::kCashAuction, req.side);
       msg.stop_px = req.stop_price;
-      return send_pkt(msg);
+      return log_send(send_pkt(msg), "deal_order_req:auction");
     }
-    case ORDER_SIDE_REPO: case ORDER_SIDE_ANTI_REPO:
+    case ORDER_SIDE_REPO:
+    case ORDER_SIDE_ANTI_REPO:
     {
       AgwMsgRepoAuctionOrder msg;
       build_order_msg(req, sess, msg, AgwBusinessType::kPledge, req.side);
       msg.stop_px = req.stop_price;
-      return send_pkt(msg);
+      return log_send(send_pkt(msg), "deal_order_req:repo");
     }
     case ORDER_SIDE_CALL:
     {
       AgwMsgIssueOrder msg;
       build_order_msg(req, sess, msg, AgwBusinessType::kIssue, AgwSide::kCall);
-      return send_pkt(msg);
+      return log_send(send_pkt(msg), "deal_order_req:issue");
     }
-    case ORDER_SIDE_PURCHASE: case ORDER_SIDE_REDEEM:
+    case ORDER_SIDE_PURCHASE:
+    case ORDER_SIDE_REDEEM:
     {
       AgwMsgETFRedemptionOrder msg;
       // todo: 待确认·联调, ETF business_type: 取 12 (AgwBusinessType::kETFRealTimePurchaseRedemption,
@@ -432,37 +467,44 @@ namespace lb_api
       else
         msg.sz_account_id = sess->account_id;
       // todo: 待确认另一市场股东账号的要求；按用户口径仅填实例市场，另一字段留空。
-      return send_pkt(msg);
+      return log_send(send_pkt(msg), "deal_order_req:etf");
     }
-    case ORDER_SIDE_PLEDGE_IN: case ORDER_SIDE_PLEDGE_OUT:
+    case ORDER_SIDE_PLEDGE_IN:
+    case ORDER_SIDE_PLEDGE_OUT:
     {
       AgwMsgPledgeInOrOutOrder msg;
       build_order_msg(req, sess, msg, AgwBusinessType::kPledgeRepoPledgeOrSign, req.side);
-      return send_pkt(msg);
+      return log_send(send_pkt(msg), "deal_order_req:pledge");
     }
     case ORDER_SIDE_SUBSCRIPTION:
     {
       AgwMsgRightsIssueOrder msg;
       build_order_msg(req, sess, msg, AgwBusinessType::kSubscriptionRatio, AgwSide::kCall);
-      return send_pkt(msg);
+      return log_send(send_pkt(msg), "deal_order_req:subscription");
     }
-    case ORDER_SIDE_COLLATERAL_BUY: case ORDER_SIDE_COLLATERAL_SELL:
+    case ORDER_SIDE_COLLATERAL_BUY:
+    case ORDER_SIDE_COLLATERAL_SELL:
     {
       AgwMsgCreditAuctionOrder msg;
       build_order_msg(req, sess, msg, AgwBusinessType::kCreditAuction,
                       req.side == ORDER_SIDE_COLLATERAL_BUY ? AgwSide::kBuy : AgwSide::kSell);
       msg.stop_px = req.stop_price;
-      return send_pkt(msg);
+      return log_send(send_pkt(msg), "deal_order_req:collateral");
     }
-    case ORDER_SIDE_MARGIN_BUY: case ORDER_SIDE_SHORT_SELL:
+    case ORDER_SIDE_MARGIN_BUY:
+    case ORDER_SIDE_SHORT_SELL:
     {
       AgwMsgMarginTradingOrder msg;
       build_order_msg(req, sess, msg, AgwBusinessType::kMarginTrading,
                       req.side == ORDER_SIDE_MARGIN_BUY ? AgwSide::kBuy : AgwSide::kSell);
       msg.stop_px = req.stop_price;
-      return send_pkt(msg);
+      return log_send(send_pkt(msg), "deal_order_req:margin");
     }
     default:
+      error_log(tlh) << "98 deal_order_req unsupported op,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",err=" << LBAPI_ERR_UNSUPPORTED_OP
+                     << ",where=deal_order_req:default" << end_log;
       return LBAPI_ERR_UNSUPPORTED_OP;
     }
   }
@@ -475,14 +517,63 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id << ",err=" << tret
+                     << ",where=deal_cancel_req:check_req_precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgCancelOrder msg;
     build_cancel_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 deal_cancel_req send fail,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id << ",err=" << sret
+                     << ",where=deal_cancel_req:send" << end_log;
+    }
+    return sret;
+  }
+
+  // deal_fund_transfer: 一户两地资金划转 (按证券账户划转资金, 810001)
+  int32_t counter98::deal_fund_transfer(const BTFundTransferReq &req)
+  {
+    if (req.direction != FUND_TRANSFER_DIR_SH_TO_SZ && req.direction != FUND_TRANSFER_DIR_SZ_TO_SH)
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 deal_fund_transfer invalid direction,op=fund_transfer,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",direction=" << static_cast<int>(req.direction) << ",fund_amount=" << req.fund_amount
+                     << ",err=" << LBAPI_ERR_INVALID_PARAM << ",where=deal_fund_transfer:direction" << end_log;
+      return LBAPI_ERR_INVALID_PARAM;
+    }
+    C98SessionInfo *sess = nullptr;
+    int32 tret = check_req_precond(req.fund_account_id.data(), req.fund_account_id.size(), sess);
+    if (unlikely(tret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98counter req precond fail,op=fund_transfer,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",direction=" << static_cast<int>(req.direction) << ",fund_amount=" << req.fund_amount
+                     << ",err=" << tret << ",where=deal_fund_transfer:check_req_precond" << end_log;
+      return tret;
+    }
+
+    lb_counter98::AgwExternalInsTETransFundReq msg;
+    build_fund_transfer_msg(req, sess, msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 deal_fund_transfer send fail,op=fund_transfer,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",direction=" << static_cast<int>(req.direction) << ",fund_amount=" << req.fund_amount
+                     << ",err=" << sret << ",where=deal_fund_transfer:send" << end_log;
+    }
+    return sret;
   }
 
   // deal_order_query: 委托查询
@@ -493,14 +584,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryOrder msg;
     build_order_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_order_batch_query: 委托批量查询
@@ -511,14 +609,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryOrder msg;
     build_order_batch_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_trade_query: 成交查询
@@ -529,14 +634,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryTradeOrder msg;
     build_trade_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_trade_batch_query: 成交批量查询
@@ -547,14 +659,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryTradeOrder msg;
     build_trade_batch_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_fund_query: 资金查询
@@ -565,14 +684,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryFund msg;
     build_fund_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_position_query: 持仓查询
@@ -583,14 +709,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQuerySelfShare msg;
     build_position_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // ---- 98 扩展查询发送 (98 柜台扩展查询消息集, RUL-26; 模式同上六个查询) ----
@@ -603,14 +736,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryMaxOrderQty msg;
     build_max_order_qty_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_total_fund_asset_query: 客户总资产查询
@@ -621,14 +761,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExternalQueryTotalFundAsset msg;
     build_total_fund_asset_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_fund_maxdraw_query: 可取资金查询
@@ -639,14 +786,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryFundMaxdraw msg;
     build_fund_maxdraw_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_cust_margin_avl_query: 融资融券信用数据(可用保证金)查询
@@ -657,14 +811,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryCustMarginAvl msg;
     build_cust_margin_avl_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_asset_debts_query: 资产负债查询
@@ -675,14 +836,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryAssetDebts msg;
     build_asset_debts_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // deal_credit_max_order_qty_query: 两融最大可委托数查询
@@ -693,14 +861,21 @@ namespace lb_api
     if (unlikely(tret != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "98counter req precond fail,ret=" << tret
-                     << ",fund_account=" << req.fund_account_id.data() << end_log;
+      error_log(tlh) << "98counter req precond fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << tret << ",where=" << __func__ << ":precond" << end_log;
       return tret;
     }
 
     lb_counter98::AgwMsgExtQueryCreditMaxOrderQty msg;
     build_credit_max_order_qty_query_msg(req, sess, msg);
-    return send_pkt(msg);
+    int32 sret = send_pkt(msg);
+    if (unlikely(sret != LBAPI_OK))
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "98 send fail,op=" << __func__ << ",acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",err=" << sret << ",where=" << __func__ << ":send" << end_log;
+    }
+    return sret;
   }
 
   // ---- 消息构建: 填充消息对象 (组包入队统一走 send_pkt) ----
@@ -836,6 +1011,37 @@ namespace lb_api
     msg.price = req.price;
   }
 
+  // build_fund_transfer_msg: 按证券账户划转资金请求 (810001)
+  void counter98::build_fund_transfer_msg(const BTFundTransferReq &req, const C98SessionInfo *sess,
+                                          lb_counter98::AgwExternalInsTETransFundReq &msg)
+  {
+    msg.client_time = 0; /// todo : 待确认时间戳格式
+    msg.cust_id = sess->cust_id;
+    msg.fund_account_id = sess->fund_account_id;
+    msg.branch_id = sess->branch_id;
+    msg.password = std::string(req.password.data()); ///< 交易加密密码取请求 (非会话登录密码)
+    to_atp_str(msg.fund_out_account_id, req.fund_out_account_id.data());
+    to_atp_str(msg.fund_in_account_id, req.fund_in_account_id.data());
+    if (req.direction == FUND_TRANSFER_DIR_SH_TO_SZ) // '1' 沪→深
+    {
+      msg.fund_out_market_id = lb_counter98::AgwMarketID::kShangHai; // 101 上海
+      msg.fund_in_market_id = lb_counter98::AgwMarketID::kShenZhen;  // 102 深圳
+    }
+    else // '2' 深→沪
+    {
+      msg.fund_out_market_id = lb_counter98::AgwMarketID::kShenZhen; // 102 深圳
+      msg.fund_in_market_id = lb_counter98::AgwMarketID::kShangHai;  // 101 上海
+    }
+    msg.value = req.fund_amount;
+    // todo : 待确认 currency 走构造默认 4 空格
+    msg.client_seq_id = req.client_req_no;
+    msg.client_feature_code = std::string(req.client_feature_code.data());
+    std::array<char, INNER_PASSWORD_LEN> tpwd_unused;
+    std::array<char, INNER_USER_INFO_LEN> tuser;
+    session_cache_.copy_pack_credentials(sess, tpwd_unused, tuser);
+    msg.user_info = tuser;
+  }
+
   // ---- agw 用户登录 (消息号 3) ----
 
   // build_agw_login_msg: 构造 agw 用户登录消息 (AgwMsgLogin; 字段对齐 source:
@@ -862,6 +1068,8 @@ namespace lb_api
     // 会话号从应答 sender_comp_id 映射 (对齐 source: 32B 原样 memcpy + 尾部 NUL)
     std::memcpy(agw_session, msg.sender_comp_id.data(), std::min(sizeof(agw_session), sizeof(msg.sender_comp_id)));
     agw_session[sizeof(agw_session) - 1] = '\0';
+    info_log(tlh) << "agw user login answer ok, agw_user=" << agw_user_.c_str()
+                  << ", agw_session=" << agw_session << ", where=deal_agwuser_login_ans:mapping" << end_log;
 
     // 回报同步 (RUL-26/27): agw 登录成功即发起; 重复成功
     // 应答会重复发送 (柜台按分区记录号幂等续传, 可接受); 内含模式/配置门控。
@@ -873,7 +1081,8 @@ namespace lb_api
     if (tsync != LBAPI_OK)
     {
       error_log(tlh) << "agw login ok but send report sync failed,ret=" << tsync
-                     << ", treat as agw login fail, close 98 link" << end_log;
+                     << ", agw_user=" << agw_user_.c_str() << ", treat as agw login fail, close 98 link"
+                     << ", err=" << tsync << ", where=deal_agwuser_login_ans:send_agw_sync" << end_log;
       lb_common::atomic_store32(&agw_login_err_, tsync);
       int16 tstate = 1;
       if (!lb_common::atomic_cas16(&agw_login_state, &tstate, 0))
@@ -1023,6 +1232,8 @@ namespace lb_api
   int32 counter98::deal_agw_login()
   {
     lb_common::lb_log_hand tlh(log_);
+    info_log(tlh) << "agw user login begin, agw_user=" << agw_user_.c_str()
+                  << ", where=deal_agw_login:entry" << end_log;
 
     int32 tn = agw_user_login_timeout_ * 10000;
     while (1)
@@ -1043,13 +1254,15 @@ namespace lb_api
         {
           // 等待在途请求超时: 直接返回, 不再投递 (在途请求仍在, 重复投递会造成双请求双应答;
           // 在途结果到达后状态自愈, 用户可再次 login 幂等获取)
-          error_log(tlh) << "agw user login wait in-flight timeout" << end_log;
+          error_log(tlh) << "agw user login wait in-flight timeout, agw_user=" << agw_user_.c_str()
+                         << ", err=" << LBAPI_ERR_LOGIN_TIMEOUT << ", where=deal_agw_login:wait-inflight" << end_log;
           return LBAPI_ERR_LOGIN_TIMEOUT;
         }
       }
       else
       {
-        info_log(tlh) << "agw user have login" << end_log;
+        info_log(tlh) << "agw user have login, agw_user=" << agw_user_.c_str()
+                      << ", state=" << t << ", where=deal_agw_login:already" << end_log;
         return LBAPI_OK;
       }
     }
@@ -1081,7 +1294,8 @@ namespace lb_api
         {
           if (lb_common::atomic_cas16(&agw_login_state, &t, 0))
           {
-            error_log(tlh) << "agw user login timeout" << end_log;
+            error_log(tlh) << "agw user login timeout, agw_user=" << agw_user_.c_str()
+                           << ", err=" << LBAPI_ERR_LOGIN_TIMEOUT << ", where=deal_agw_login:login-timeout" << end_log;
             return LBAPI_ERR_LOGIN_TIMEOUT;
           }
         }
@@ -1092,7 +1306,8 @@ namespace lb_api
       }
       else
       {
-        info_log(tlh) << "agw user login ok" << end_log;
+        info_log(tlh) << "agw user login ok, agw_user=" << agw_user_.c_str()
+                      << ", state=" << t << ", where=deal_agw_login:login-ok" << end_log;
         return LBAPI_OK;
       }
     }
@@ -1115,12 +1330,13 @@ namespace lb_api
     lb_counter98::AgwMsgLogin msg;
     build_agw_login_msg(msg);
     int32 ret = send_pkt(msg, LINK_EVENT_TYPE_AGWUSER_LOGIN);
-    if (ret < 0)
+    if (ret != 0)
     {
       // 投递失败: 设置异步错误码并复位状态 (同步等待方读取返回)
       lb_common::atomic_store32(&agw_login_err_, LBAPI_ERR_SEND_QUEUE_FULL);
       lb_common::atomic_store16(&agw_login_state, 0);
-      error_log(tlh) << "add agw user login event error,ret=" << ret << end_log;
+      error_log(tlh) << "add agw user login event error,ret=" << ret << ", agw_user=" << agw_user_.c_str()
+                     << ", err=" << LBAPI_ERR_SEND_QUEUE_FULL << ", where=delive_agw_login_event:send" << end_log;
       return LBAPI_ERR_SEND_QUEUE_FULL;
     }
     info_log(tlh) << "add agw user login event ok" << end_log;
@@ -1146,17 +1362,20 @@ namespace lb_api
     int64 pos = take_req_que_mem(data, sizeof(acc_login_event_info), LINK_EVENT_TYPE_ACCOUNT_LOGIN);
     if (pos <= 0)
     {
-      error_log(tlh) << "add 98 cust login event to queue error,branch_id=" << info.branch_id
+      error_log(tlh) << "add 98 cust login event to queue error,cust=" << info.cust_id
+                     << ",branch_id=" << info.branch_id
                      << ",fund_account=" << info.fund_account_id << ",session=" << info.session
-                     << ",client_req_no=" << info.cust_req_no << ",ret= " << pos << end_log;
+                     << ",client_req_no=" << info.cust_req_no
+                     << ",err=" << LBAPI_ERR_SEND_QUEUE_FULL << ",where=deal_login_req:enqueue" << end_log;
       return LBAPI_ERR_SEND_QUEUE_FULL;
     }
     std::memcpy(data + sizeof(link_send_event), &info, sizeof(acc_login_event_info));
     cmt_req_que_mem(pos, sizeof(acc_login_event_info));
 
-    info_log(tlh) << "add 98 cust login event to queue,branch_id=" << info.branch_id
+    info_log(tlh) << "add 98 cust login event to queue,cust=" << info.cust_id
+                  << ",branch_id=" << info.branch_id
                   << ",fund_account=" << info.fund_account_id << ",session=" << info.session
-                  << ",client_req_no=" << info.cust_req_no << end_log;
+                  << ",client_req_no=" << info.cust_req_no << ",where=deal_login_req:enqueue-ok" << end_log;
     return LBAPI_OK;
   }
 
@@ -1203,8 +1422,7 @@ namespace lb_api
   //   会话不存在 → 插入会话缓存 + log_98 占位(USER) + 组包发送 800005;
   //   会话存在   → 该账户 log_98.to_login: 已登录→幂等直达极速柜台登录 / 在途→合并忽略 /
   //               NONE/LOGOUT→覆盖会话字段+占位发送。
-  // 成功返回消息长度 (含消息头), 0-不需重复登陆, <0 出错
-  int32 counter98::deal_cust_login(const acc_login_event_info &req, char *o_buf, int32 buf_len)
+  int32 counter98::deal_cust_login(int32 &o_msglen, const acc_login_event_info &req, char *o_buf, int32 buf_len)
   {
     lb_common::lb_log_hand tlh(log_);
 
@@ -1219,8 +1437,10 @@ namespace lb_api
 
     if (unlikely(sess == nullptr))
     {
-      error_log(tlh) << "98 cust login but session absent after create,fund_account=" << req.fund_account_id << end_log;
-      // ans_cust_login(req, LBAPI_ERR_STATE_LIMITED, "98 login session create error");
+      error_log(tlh) << "98 cust login but session absent after create,op=deal_cust_login,acc=" << req.fund_account_id
+                     << "/" << req.branch_id << ",client_req_no=" << req.cust_req_no
+                     << ",err=" << LBAPI_ERR_STATE_LIMITED << ",where=deal_cust_login:session-create" << end_log;
+      ans_cust_login(req, LBAPI_ERR_STATE_LIMITED, "98 login session create error");
       return LBAPI_ERR_STATE_LIMITED;
     }
     int32 thavelog = 0;
@@ -1242,11 +1462,17 @@ namespace lb_api
           session_cache_.update_session_info(sess, req);
         }
         // 已登录账户重复登录事件: 幂等直达极速柜台登录 (deal_login_req 已分级, 此为防御)
-        info_log(tlh) << "98 cust have login ok (engine path), direct to fast counter login,fund_account="
-                      << req.fund_account_id << ",client_req_no=" << req.cust_req_no << end_log;
-        return delive_fast_counter_login(info);
+        info_log(tlh) << "98 cust have login ok (engine path), direct to fast counter login,op=deal_cust_login,acc="
+                      << req.fund_account_id << "/" << req.branch_id << ",client_req_no=" << req.cust_req_no
+                      << ",where=deal_cust_login:idempotent" << end_log;
+
+        tret = delive_fast_counter_login(info);
+        if (tret != 0)
+        {
+          ans_cust_login(req, tret, "deliver fast counter login event error");
+        }
       }
-      return 0; ///< 在途合并, 忽略
+      return LBAPI_ERR_NOT_LOG_CUST; ///< 在途合并, 忽略
     }
 
     if (!tfresh && req.user_origin == 1)
@@ -1255,7 +1481,13 @@ namespace lb_api
       session_cache_.update_session_info(sess, req);
     }
 
-    return build_login_msg(req, o_buf, buf_len);
+    tret = build_login_msg(req, o_buf, buf_len);
+    if (tret <= 0)
+    {
+      ans_cust_login(req, LBAPI_ERR_BUILD_MSG, "build fast counter login msg error");
+    }
+    o_msglen = tret;
+    return 0;
   }
 
   // build_login_msg: 构造 ATP 账户登录消息 (AgwMsgCustLoginReq, 消息号 800005)
@@ -1287,7 +1519,7 @@ namespace lb_api
                      << ",fund_account=" << info.fund_account_id << ",session=" << info.session
                      << ",client_req_no=" << info.cust_req_no << end_log;
       // ans_cust_login(info, LBAPI_ERR_BUILD_MSG, "build fast counter login msg error");
-      return LBAPI_ERR_MSG_LEN;
+      return 0 - LBAPI_ERR_MSG_LEN;
     }
     return encode_pkt_to(msg, o_buf, buf_len);
   }
@@ -1299,7 +1531,7 @@ namespace lb_api
     // note : 这里对极速柜台做了特殊处理，因为个微和fpga柜台登陆的不一致。
     // fpga 用户下线的降级判定不在此处: 柜台 deal_cust_login 在 to_login 占位后判定
     // (fpga_state 非正常(故障/故障切换柜台) → 不登录 FPGA, 本地降级成功回调)
-    lb_common::que_mth_buf *tq = nullptr;
+    lb_common::que_ccw_buf *tq = nullptr;
     int16 tlink_type = 0;
     if (fast_counter_type_ == counter_type::gewei)
     {
@@ -1394,7 +1626,7 @@ namespace lb_api
     int32 terr = static_cast<int32>(msg.permisson_error_code);
     info_log(tlh) << "recv 98 cust login answer msg,fund_units=" << msg.fund_account_array.size()
                   << ",client_seq_id=" << msg.client_seq_id << ",permisson_error_code=" << terr
-                  << ",key_error_code=" << msg.key_error_code.c_str() << end_log;
+                  << ",key_error_code=" << msg.key_error_code.c_str() << ",where=deal_cust_login_ans:entry" << end_log;
 
     // 应答资金账户组中每个已缓存会话的账户逐一处理 (多账户并发在途按资金账号自然区分)
     for (const auto &fu : msg.fund_account_array)
@@ -1439,7 +1671,7 @@ namespace lb_api
         // 用户登录时 98 成功而极速失败, 再次发起登录时仍可发起极速登录)
         acc_login_event_info info;
         build_fast_counter_login_event(sess, info);
-        if (delive_fast_counter_login(info) < 0 && tuser_wait == 1)
+        if (delive_fast_counter_login(info) != 0 && tuser_wait == 1)
         {
           // 投递失败且用户在等终态: 在途已被 ans_login_ok 消费, ans_cust_login 的
           // clear_pending 门控不再放行 —— 直接回调失败终态; log_98 保持 OK,
@@ -1462,14 +1694,18 @@ namespace lb_api
         }
         else if (sess->log_98.is_logined())
         {
-          info_log(tlh) << "ignore late 98 cust login fail ans,cust have login ok" << end_log;
+          info_log(tlh) << "ignore late 98 cust login fail ans,cust have login ok,op=deal_cust_login_ans,acc="
+                        << fu.fund_account_id.data() << ",client_seq_id=" << msg.client_seq_id
+                        << ",where=deal_cust_login_ans:late-fail-ignore" << end_log;
           acc_login_event_info info;
           build_fast_counter_login_event(sess, info);
-          if (delive_fast_counter_login(info) < 0)
+          if (delive_fast_counter_login(info) != 0)
           {
             // 已成功账户的补投递失败: 无用户在途 (早经终态回调), 仅记日志
-            error_log(tlh) << "98 late fail ans delive fast counter login error,client_seq_id="
-                           << msg.client_seq_id << end_log;
+            error_log(tlh) << "98 late fail ans delive fast counter login error,op=deal_cust_login_ans,acc="
+                           << fu.fund_account_id.data() << ",client_seq_id="
+                           << msg.client_seq_id << ",err=" << LBAPI_ERR_SEND_QUEUE_FULL
+                           << ",where=deal_cust_login_ans:late-fail-delive" << end_log;
           }
         }
       }
@@ -1723,6 +1959,22 @@ namespace lb_api
         }
         break;
       }
+      case c98_disp_key(lb_counter98::kAgwExternalInsTETransFundResp, 2): // 810002 按证券账户划转资金应答
+      {
+        lb_counter98::AgwExternalInsTETransFundResp msg;
+        if (c98_decode_body(msg, body, body_len))
+        {
+          deal_fund_transfer_result(msg);
+        }
+        else
+        {
+          lb_common::lb_log_hand tlh(log_);
+          error_log(tlh) << "98 counter recv fund transfer resp decode error" << end_log;
+          cb_mgr_->on_event(api_event_type::not_support_msg, LBAPI_ERR_MSG_LEN,
+                            "98 fund transfer resp decode error");
+        }
+        break;
+      }
       case c98_disp_key(lb_counter98::kAgwMsgExtQueryResultSelfShare, 2): // 7400714 自研股份查询结果 (对齐 source)
       {
         lb_counter98::AgwMsgExtQueryResultSelfShare msg;
@@ -1869,28 +2121,53 @@ namespace lb_api
 
   // ---- 回报处理: OrderStatusAck / TradeER → API 回调 ----
 
+  // ----------------------------------------------------------------------------
+  // 98 应答错误码判定原则 (委托/撤单/成交回报等携带 reject_reason_code/key_error_code 的消息):
+  //   1) 消息有 reject_reason_code 且 != 0 → 直接用其值;
+  //   2) 否则看 key_error_code: 空 → 0; 非空 → 先尝试解析为整数, 成功则用之;
+  //      非数字串 → 统一柜台错误码 LBAPI_ERR_COUNTER。
+  //   (消息无 reject_reason_code 成员时传 0 即可, 如 AgwMsgTradeExecutionReportSeqNum)
+  // ----------------------------------------------------------------------------
+  static int32_t resolve_98_err(int32_t reject_reason_code,
+                                const lb_counter98::String_def &key_error_code)
+  {
+    if (reject_reason_code != 0)
+      return api_counter_err(reject_reason_code);
+    if (key_error_code.empty())
+      return 0;
+    errno = 0;
+    const char *s = key_error_code.c_str();
+    char *end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    // 非数字串: strtol 返回 0 且 end==s(不触发故障), 安全回落统一柜台错误码;
+    // 数字溢出: errno==ERANGE (long 溢出截断不可靠), 同样回落统一柜台错误码。
+    if (end != s && *end == '\0' && errno != ERANGE)
+      return api_counter_err(static_cast<int32_t>(v)); // 数字串 → 整数(负则转正)
+    return LBAPI_ERR_COUNTER;                          // 非数字串 / 溢出 → 统一柜台错误码
+  }
+
   // deal_order_status_ack: 委托状态响应 → 委托确认(on_order_rtn) 或 撤单确认(on_cancel_rsp)
   // 区分依据: orig_cli_ord_no != 0 为撤单响应 (被撤原单号), 否则为委托确认 [待确认]
   void counter98::deal_order_status_ack(const lb_counter98::AgwMsgOrderStatusAck &msg)
   {
     lb_common::lb_log_hand tlh(log_);
-    info_log(tlh) << "recv 98 order status ack, exec_type=" << msg.exec_type << ", client_seq_id=" << msg.client_seq_id
-                  << ", client_order_no=" << msg.client_order_no << ", orig_cli_ord_no=" << msg.orig_cli_ord_no
-                  << ", ord_status=" << static_cast<uint32>(msg.order_status)
-                  << ", reject_reason=" << msg.reject_reason_code << end_log;
+    debug_log(tlh) << "recv 98 order status ack, exec_type=" << msg.exec_type << ", client_seq_id=" << msg.client_seq_id
+                   << ", client_order_no=" << msg.client_order_no << ", orig_cli_ord_no=" << msg.orig_cli_ord_no
+                   << ", ord_status=" << static_cast<uint32>(msg.order_status)
+                   << ", reject_reason=" << msg.reject_reason_code << end_log;
 
     // 分区去重 + 断点推进 (RUL-30): 记录号未超过该分区已消费位置 → 重复回报丢弃
     if (!consume_report_pos(msg))
     {
-      info_log(tlh) << "drop duplicated 98 order status ack, partition=" << static_cast<uint32>(msg.partition)
-                    << ", index=" << msg.index << ", client_seq_id=" << msg.client_seq_id << end_log;
+      debug_log(tlh) << "drop duplicated 98 order status ack, partition=" << static_cast<uint32>(msg.partition)
+                     << ", index=" << msg.index << ", client_seq_id=" << msg.client_seq_id << end_log;
       return;
     }
 
     StreamInfo si_out;
     si_out.counter = counter_type::fixed_98; ///< 98 柜台回报流 (RUL-32)
-    si_out.partno = msg.partition;                                      ///< 回报分区号
-    si_out.stream_seq = msg.index;                                      ///< 分区内回报记录号 (RUL-33)
+    si_out.partno = msg.partition;           ///< 回报分区号
+    si_out.stream_seq = msg.index;           ///< 分区内回报记录号 (RUL-33)
 
     // 委托确认 (对齐 source deal_order_ack: err_code 由 key_error_code 派生, cancel_qty 不钳制)
     alignas(32) OrderRtn out;
@@ -1915,8 +2192,20 @@ namespace lb_api
     out.cancel_qty = msg.order_qty - msg.leaves_qty - msg.cum_qty; ///< source: 不钳制
     out.order_time = msg.transact_time;
     out.update_time = msg.transact_time;
-    out.rtn_type = msg.exec_type;                                            ///< 字典基准: ATP ExecType 透传 (RSP_TYPE_*, char)
-    out.err_code = msg.key_error_code.empty() ? 0 : LBAPI_ERR_INVALID_PARAM; ///< source 判定
+    out.rtn_type = msg.exec_type;                                              ///< 字典基准: ATP ExecType 透传 (RSP_TYPE_*, char)
+    out.err_code = resolve_98_err(msg.reject_reason_code, msg.key_error_code); ///< 优先 reject_reason_code, 0/空兜底 key_error_code(数字→整/非数字→LBAPI_ERR_COUNTER)
+
+    if (out.err_code != 0)
+    {
+      // req5: 柜台应答处理后出错 → 明细日志 (客户/操作/证券/数量价格/柜台码/内部码/错在哪)
+      error_log(tlh) << "98 order status ack counter err,op=deal_order,acc=" << out.fund_account_id.data()
+                     << "/" << out.branch_id.data() << ",cust=" << out.cust_id.data()
+                     << ",sec=" << out.security_id.data() << "/" << out.market_type
+                     << ",side=" << static_cast<int>(out.side) << ",px=" << out.order_price
+                     << ",qty=" << out.order_qty << ",cli_seq=" << out.client_seq_id
+                     << ",ctr_err=" << msg.reject_reason_code << ",err=" << out.err_code
+                     << ",where=deal_order_status_ack:resolve-err" << end_log;
+    }
 
     cb_mgr_->on_order_rtn(si_out, out);
   }
@@ -1926,22 +2215,22 @@ namespace lb_api
   void counter98::deal_cancel_ans(const lb_counter98::AgwMsgOrderStatusAck &msg)
   {
     lb_common::lb_log_hand tlh(log_);
-    info_log(tlh) << "recv 98 cancel ans, client_seq_id=" << msg.client_seq_id
-                  << ", orig_cli_ord_no=" << msg.orig_cli_ord_no
-                  << ", key_error_code=" << msg.key_error_code.c_str() << end_log;
+    debug_log(tlh) << "recv 98 cancel ans, client_seq_id=" << msg.client_seq_id
+                   << ", orig_cli_ord_no=" << msg.orig_cli_ord_no
+                   << ", key_error_code=" << msg.key_error_code.c_str() << end_log;
 
     // 分区去重 + 断点推进 (RUL-30, 撤单应答通道; 解码同 AgwMsgOrderStatusAck)
     if (!consume_report_pos(msg))
     {
-      info_log(tlh) << "drop duplicated 98 cancel ans, partition=" << static_cast<uint32>(msg.partition)
-                    << ", index=" << msg.index << ", client_seq_id=" << msg.client_seq_id << end_log;
+      debug_log(tlh) << "drop duplicated 98 cancel ans, partition=" << static_cast<uint32>(msg.partition)
+                     << ", index=" << msg.index << ", client_seq_id=" << msg.client_seq_id << end_log;
       return;
     }
 
     StreamInfo si_out;
     si_out.counter = counter_type::fixed_98; ///< 98 柜台回报流 (RUL-32)
-    si_out.partno = msg.partition;                                      ///< 回报分区号
-    si_out.stream_seq = msg.index;                                      ///< 分区内回报记录号 (RUL-33)
+    si_out.partno = msg.partition;           ///< 回报分区号
+    si_out.stream_seq = msg.index;           ///< 分区内回报记录号 (RUL-33)
 
     CancelRsp out;
     std::memset(&out, 0, sizeof(out));
@@ -1953,8 +2242,20 @@ namespace lb_api
     out.client_req_no = msg.client_seq_id;  ///< 撤单请求号回显 (组包时写入 client_seq_id)
     out.client_seq_id = msg.client_seq_id;  ///< source: 撤单应答客户号
     out.order_sys_no = msg.orig_cli_ord_no; ///< 被撤原单柜台委托号
-    out.err_code = msg.key_error_code.empty() ? 0 : LBAPI_ERR_INVALID_PARAM;
+    out.err_code = resolve_98_err(msg.reject_reason_code, msg.key_error_code);
     out.rej_api = 0;
+
+    if (out.err_code != 0)
+    {
+      // req5: 柜台应答处理后出错 → 明细日志 (客户/操作/证券/柜台码/内部码/错在哪)
+      error_log(tlh) << "98 cancel ans counter err,op=deal_cancel,acc=" << out.fund_account_id.data()
+                     << "/" << out.branch_id.data() << ",cust=" << out.cust_id.data()
+                     << ",sec=" << out.market_type << ",cli_seq=" << out.client_seq_id
+                     << ",order_sys_no=" << out.order_sys_no
+                     << ",ctr_err=" << msg.reject_reason_code << "/" << msg.key_error_code.c_str()
+                     << ",err=" << out.err_code << ",where=deal_cancel_ans:resolve-err" << end_log;
+    }
+
     cb_mgr_->on_cancel_rsp(si_out, out);
   }
 
@@ -1964,22 +2265,22 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     char texec[33];
     from_atp_cstr(texec, sizeof(texec), msg.exec_id);
-    info_log(tlh) << "recv 98 trade er, client_seq_id=" << msg.client_seq_id
-                  << ", client_order_no=" << msg.client_order_no << ", exec_id=" << texec
-                  << ", last_px=" << msg.last_px << ", last_qty=" << msg.last_qty << end_log;
+    debug_log(tlh) << "recv 98 trade er, client_seq_id=" << msg.client_seq_id
+                   << ", client_order_no=" << msg.client_order_no << ", exec_id=" << texec
+                   << ", last_px=" << msg.last_px << ", last_qty=" << msg.last_qty << end_log;
 
     // 分区去重 + 断点推进 (RUL-30, 成交回报通道)
     if (!consume_report_pos(msg))
     {
-      info_log(tlh) << "drop duplicated 98 trade er, partition=" << static_cast<uint32>(msg.partition)
-                    << ", index=" << msg.index << ", client_seq_id=" << msg.client_seq_id << end_log;
+      debug_log(tlh) << "drop duplicated 98 trade er, partition=" << static_cast<uint32>(msg.partition)
+                     << ", index=" << msg.index << ", client_seq_id=" << msg.client_seq_id << end_log;
       return;
     }
 
     StreamInfo si_out;
     si_out.counter = counter_type::fixed_98; ///< 98 柜台回报流 (RUL-32)
-    si_out.partno = msg.partition;                                      ///< 回报分区号
-    si_out.stream_seq = msg.index;                                      ///< 分区内回报记录号 (RUL-33)
+    si_out.partno = msg.partition;           ///< 回报分区号
+    si_out.stream_seq = msg.index;           ///< 分区内回报记录号 (RUL-33)
 
     // RUL-23: 成交回报通道按 exec_type 分流 —— 仅 'F' 已成交进 on_trade_rtn;
     // 其余事件类型(委托确认'0'/撤单成交'4'/委托废单'8'/内部'1'等)转 OrderRtn 走 on_order_rtn
@@ -1999,15 +2300,28 @@ namespace lb_api
       oord.order_price = msg.price;
       oord.order_qty = msg.order_qty;
       oord.client_seq_id = msg.client_seq_id;
-      oord.rtn_type = msg.exec_type;                                            ///< ATP ExecType 透传 (RSP_TYPE_*)
-      oord.err_code = msg.key_error_code.empty() ? 0 : LBAPI_ERR_INVALID_PARAM; ///< 同 deal_order_status_ack 判定
-      oord.order_sys_no = msg.client_order_no;                                  ///< 协议: client_order_no = 柜台委托编号
+      oord.rtn_type = msg.exec_type;                         ///< ATP ExecType 透传 (RSP_TYPE_*)
+      oord.err_code = resolve_98_err(0, msg.key_error_code); ///< 同 deal_order_status_ack 判定
+      oord.order_sys_no = msg.client_order_no;               ///< 协议: client_order_no = 柜台委托编号
       oord.frozen_amount = 0;
       oord.fee = msg.fee;
       oord.trade_qty = msg.cum_qty;
       oord.cancel_qty = msg.order_qty - msg.leaves_qty - msg.cum_qty; ///< source: 不钳制
       oord.order_time = msg.transact_time;
       oord.update_time = msg.transact_time;
+
+      if (oord.err_code != 0)
+      {
+        // req5: 柜台应答处理后出错 → 明细日志 (客户/操作/证券/数量价格/柜台码/内部码/错在哪)
+        error_log(tlh) << "98 trade er (order) counter err,op=deal_order,acc=" << oord.fund_account_id.data()
+                       << "/" << oord.branch_id.data() << ",cust=" << oord.cust_id.data()
+                       << ",sec=" << oord.security_id.data() << "/" << oord.market_type
+                       << ",side=" << static_cast<int>(oord.side) << ",px=" << oord.order_price
+                       << ",qty=" << oord.order_qty << ",cli_seq=" << oord.client_seq_id
+                       << ",ctr_err=" << msg.key_error_code.c_str() << ",err=" << oord.err_code
+                       << ",where=deal_trade_er:order-branch-resolve-err" << end_log;
+      }
+
       cb_mgr_->on_order_rtn(si_out, oord);
       return;
     }
@@ -2052,11 +2366,14 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 order query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 order query result error,op=deal_order_query,acc=" << msg.fund_account_id.data()
+                     << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_order_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 order query result, count=" << msg.order_array.size()
-                  << ", total_num=" << msg.total_num << ", last_index=" << msg.last_index << end_log;
+    debug_log(tlh) << "recv 98 order query result, count=" << msg.order_array.size()
+                   << ", total_num=" << msg.total_num << ", last_index=" << msg.last_index << end_log;
 
     const int32 count = static_cast<int32>(msg.order_array.size());
     if (count <= 0)
@@ -2108,11 +2425,14 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 trade query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 trade query result error,op=deal_trade_query,acc=" << msg.fund_account_id.data()
+                     << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_trade_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 trade query result, count=" << msg.order_array.size()
-                  << ", total_num=" << msg.total_num << ", last_index=" << msg.last_index << end_log;
+    debug_log(tlh) << "recv 98 trade query result, count=" << msg.order_array.size()
+                   << ", total_num=" << msg.total_num << ", last_index=" << msg.last_index << end_log;
 
     const int32 count = static_cast<int32>(msg.order_array.size());
     if (count <= 0)
@@ -2160,11 +2480,14 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 fund query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 fund query result error,op=deal_fund_query,acc=" << msg.fund_account_id.data()
+                     << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_fund_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 fund query result, avail_t0=" << msg.available_t0
-                  << ", avail_tall=" << msg.available_tall << end_log;
+    debug_log(tlh) << "recv 98 fund query result, avail_t0=" << msg.available_t0
+                   << ", avail_tall=" << msg.available_tall << end_log;
 
     CustFundInfo info;
     std::memset(&info, 0, sizeof(info));
@@ -2178,17 +2501,44 @@ namespace lb_api
     cb_mgr_->on_fund_query_ans(info);
   }
 
+  // deal_fund_transfer_result: 按证券账户划转资金应答 (810002) → on_fund_transfer_rsp
+  void counter98::deal_fund_transfer_result(const lb_counter98::AgwExternalInsTETransFundResp &msg)
+  {
+    lb_common::lb_log_hand tlh(log_);
+    if (msg.external_ins_error_code != 0)
+    {
+      error_log(tlh) << "98 fund transfer result error,op=fund_transfer,acc=" << msg.fund_account_id.data()
+                     << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.external_ins_error_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",where=deal_fund_transfer_result:resolve-err" << end_log;
+    }
+    debug_log(tlh) << "recv 98 fund transfer result, err_code=" << msg.external_ins_error_code
+                   << ", client_seq_id=" << msg.client_seq_id << end_log;
+
+    BTFundTransferRsp rsp;
+    std::memset(&rsp, 0, sizeof(rsp));
+    rsp.client_req_no = msg.client_seq_id;
+    from_atp_str(rsp.cust_id, msg.cust_id);
+    from_atp_str(rsp.fund_account_id, msg.fund_account_id);
+    from_atp_str(rsp.branch_id, msg.branch_id);
+    rsp.err_code = static_cast<int32_t>(msg.external_ins_error_code);
+    cb_mgr_->on_fund_transfer_rsp(rsp);
+  }
+
   // deal_share_query_result: 持仓查询结果 → on_position_query_ans(CustPositionInfo*, ctl)
   void counter98::deal_share_query_result(const lb_counter98::AgwMsgExtQueryResultSelfShare &msg)
   {
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 share query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 share query result error,op=deal_share_query,acc=" << msg.fund_account_id.data()
+                     << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_share_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 share query result, count=" << msg.order_array.size()
-                  << ", total_num=" << msg.total_num << ", last_index=" << msg.last_index << end_log;
+    debug_log(tlh) << "recv 98 share query result, count=" << msg.order_array.size()
+                   << ", total_num=" << msg.total_num << ", last_index=" << msg.last_index << end_log;
 
     const int32 count = static_cast<int32>(msg.order_array.size());
     if (count <= 0)
@@ -2249,11 +2599,14 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 max order qty query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 max order qty query result error,op=deal_max_order_qty_query,acc=" << msg.fund_account_id.data()
+                     << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_max_order_qty_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 max order qty query result, max_order_qty=" << msg.max_order_qty
-                  << ", theoretical_order_qty=" << msg.theoretical_order_qty << end_log;
+    debug_log(tlh) << "recv 98 max order qty query result, max_order_qty=" << msg.max_order_qty
+                   << ", theoretical_order_qty=" << msg.theoretical_order_qty << end_log;
 
     CustMaxOrderQtyInfo info;
     std::memset(&info, 0, sizeof(info));
@@ -2276,10 +2629,13 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 total fund asset query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 total fund asset query result error,op=deal_total_fund_asset_query,acc="
+                     << msg.fund_account_id.data() << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_total_fund_asset_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 total fund asset query result, count=" << msg.order_array.size() << end_log;
+    debug_log(tlh) << "recv 98 total fund asset query result, count=" << msg.order_array.size() << end_log;
 
     const int32 count = static_cast<int32>(msg.order_array.size());
     if (count <= 0)
@@ -2364,10 +2720,13 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 fund maxdraw query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 fund maxdraw query result error,op=deal_fund_maxdraw_query,acc=" << msg.fund_account_id.data()
+                     << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_fund_maxdraw_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 fund maxdraw query result, count=" << msg.order_array.size() << end_log;
+    debug_log(tlh) << "recv 98 fund maxdraw query result, count=" << msg.order_array.size() << end_log;
 
     const int32 count = static_cast<int32>(msg.order_array.size());
     if (count <= 0)
@@ -2420,10 +2779,13 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 cust margin avl query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 cust margin avl query result error,op=deal_cust_margin_avl_query,acc="
+                     << msg.fund_account_id.data() << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_cust_margin_avl_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 cust margin avl query result, margin_avl=" << msg.margin_avl << end_log;
+    debug_log(tlh) << "recv 98 cust margin avl query result, margin_avl=" << msg.margin_avl << end_log;
 
     CustMarginAvlInfo info;
     std::memset(&info, 0, sizeof(info));
@@ -2468,11 +2830,14 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 asset debts query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 asset debts query result error,op=deal_asset_debts_query,acc=" << msg.fund_account_id.data()
+                     << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_asset_debts_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 asset debts query result, asset=" << msg.asset
-                  << ", liability=" << msg.liability << end_log;
+    debug_log(tlh) << "recv 98 asset debts query result, asset=" << msg.asset
+                   << ", liability=" << msg.liability << end_log;
 
     AssetDebtsInfo info;
     std::memset(&info, 0, sizeof(info));
@@ -2570,10 +2935,13 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     if (msg.query_result_code != 0)
     {
-      warning_log(tlh) << "98 credit max order qty query result error, code=" << msg.query_result_code
-                       << ", err=" << msg.key_error_msg.c_str() << end_log;
+      error_log(tlh) << "98 credit max order qty query result error,op=deal_credit_max_order_qty_query,acc="
+                     << msg.fund_account_id.data() << "/" << msg.branch_id.data() << ",cust=" << msg.cust_id.data()
+                     << ",cli_seq=" << msg.client_seq_id << ",ctr_err=" << msg.query_result_code
+                     << ",err=" << LBAPI_ERR_COUNTER << ",err_msg=" << msg.key_error_msg.c_str()
+                     << ",where=deal_credit_max_order_qty_query_result:resolve-err" << end_log;
     }
-    info_log(tlh) << "recv 98 credit max order qty query result, max_order_qty=" << msg.max_order_qty << end_log;
+    debug_log(tlh) << "recv 98 credit max order qty query result, max_order_qty=" << msg.max_order_qty << end_log;
 
     CreditMaxOrderQtyInfo info;
     std::memset(&info, 0, sizeof(info));
@@ -2622,7 +2990,7 @@ namespace lb_api
     o_rtn.err_code = err_code;
 
     o_stream.counter = counter_type::fixed_98; ///< API 层拒绝 = 柜台回报流 (RUL-32)
-    o_stream.partno = 0;                                                  ///< 无回报消息, 无分区
+    o_stream.partno = 0;                       ///< 无回报消息, 无分区
     o_stream.stream_seq = 0;
   }
 
@@ -2640,8 +3008,19 @@ namespace lb_api
     o_rtn.rej_api = 1; ///< API 层拒绝 (队列满/发送失败)
 
     o_stream.counter = counter_type::fixed_98; ///< API 层拒绝 = 柜台回报流 (RUL-32)
-    o_stream.partno = 0;                                                  ///< 无回报消息, 无分区
+    o_stream.partno = 0;                       ///< 无回报消息, 无分区
     o_stream.stream_seq = 0;
+  }
+
+  void counter98::build_api_fund_transfer_rej(const lb_counter98::AgwExternalInsTETransFundReq &msg,
+                                              int32 err_code, BTFundTransferRsp &o_rsp)
+  {
+    std::memset(&o_rsp, 0, sizeof(o_rsp));
+    o_rsp.client_req_no = msg.client_seq_id; ///< 原请求 client_req_no
+    from_atp_str(o_rsp.cust_id, msg.cust_id);
+    from_atp_str(o_rsp.fund_account_id, msg.fund_account_id);
+    from_atp_str(o_rsp.branch_id, msg.branch_id);
+    o_rsp.err_code = err_code; ///< API 层发送失败错误码 (正值)
   }
 
   template <typename OrderT>
@@ -2710,6 +3089,18 @@ namespace lb_api
         StreamInfo o_stream;
         build_api_cancel_rej(m, err_ret, o_rtn, o_stream);
         cb_mgr_->on_cancel_rsp(o_stream, o_rtn);
+      }
+      break;
+    }
+    case lb_counter98::kAgwExternalInsTETransFundReq: // 810001 按证券账户划转资金请求
+    {
+      // 划转发送失败: 解回原请求体, 构造 BTFundTransferRsp 通知客户
+      lb_counter98::AgwExternalInsTETransFundReq m;
+      if (c98_decode_body(m, body, body_len))
+      {
+        BTFundTransferRsp o_rsp;
+        build_api_fund_transfer_rej(m, err_ret, o_rsp);
+        cb_mgr_->on_fund_transfer_rsp(o_rsp);
       }
       break;
     }

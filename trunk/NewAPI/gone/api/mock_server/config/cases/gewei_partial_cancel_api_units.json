@@ -1,0 +1,712 @@
+{
+  "name": "gewei_partial_cancel_api_units",
+  "deadline_ms": 25000,
+  "environment": {
+    "schema_version": 1,
+    "pair": "98+gewei",
+    "limits": {
+      "deadline_ms": 20000
+    },
+    "endpoints": [
+      {
+        "group": "g1",
+        "id": "c98",
+        "role": "c98",
+        "port": 0
+      },
+      {
+        "group": "g1",
+        "id": "gewei",
+        "role": "gewei",
+        "port": 0
+      }
+    ],
+    "clients": [
+      {
+        "group": "g1",
+        "id": "c1",
+        "fields": {
+          "fund_account_id": "F001",
+          "cust_id": "C001",
+          "branch_id": "B001",
+          "account_id": "A001",
+          "password": "test",
+          "board_no": 1,
+          "user_id": 1,
+          "session_id": 101
+        }
+      }
+    ],
+    "templates": {
+      "agw_ok": {
+        "protocol": "98",
+        "message": 3,
+        "fields": {
+          "heart_bt_int": 5
+        }
+      },
+      "account_ok": {
+        "protocol": "98",
+        "message": 800006,
+        "fields": {
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "fund_account_array": [
+            {
+              "fund_account_id": {
+                "from": "client.fund_account_id"
+              },
+              "branch_id": {
+                "from": "client.branch_id"
+              },
+              "account_array": [
+                {
+                  "account_id": {
+                    "from": "client.account_id"
+                  },
+                  "market_id": 101
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "98_heartbeat": {
+        "protocol": "98",
+        "message": 0,
+        "fields": {}
+      },
+      "fast_ok": {
+        "protocol": "gewei",
+        "message": 2001,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "account_id": {
+            "from": "client.account_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "agw_seq_id": 0,
+          "error_code": 0
+        }
+      },
+      "fast_heartbeat": {
+        "protocol": "gewei",
+        "message": 3,
+        "fields": {}
+      },
+      "order": {
+        "protocol": "gewei",
+        "message": 2003,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "account_id": {
+            "from": "client.account_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "order_id": {
+            "from": "vars.order_sys_no_text"
+          },
+          "clordno": {
+            "from": "vars.order_sys_no"
+          },
+          "security_id": {
+            "from": "request.security_id"
+          },
+          "market_id": 101,
+          "side": {
+            "from": "request.side"
+          },
+          "ord_type": {
+            "from": "request.order_type"
+          },
+          "price": {
+            "from": "request.order_price"
+          },
+          "order_qty": {
+            "from": "request.order_qty"
+          },
+          "ord_status": 1
+        }
+      },
+      "cancel": {
+        "protocol": "gewei",
+        "message": 2004,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "account_id": {
+            "from": "client.account_id"
+          },
+          "client_seq_id": {
+            "from": "event.client_seq_id"
+          },
+          "order_id": {
+            "from": "vars.order_sys_no_text"
+          },
+          "clordno": {
+            "from": "vars.order_sys_no"
+          },
+          "security_id": {
+            "from": "request.security_id"
+          },
+          "market_id": 101,
+          "side": {
+            "from": "request.side"
+          },
+          "ord_type": {
+            "from": "request.order_type"
+          },
+          "price": {
+            "from": "request.order_price"
+          },
+          "order_qty": {
+            "from": "request.order_qty"
+          },
+          "ord_status": 5,
+          "orig_clordno": {
+            "from": "vars.order_sys_no"
+          }
+        }
+      },
+      "fill1": {
+        "protocol": "gewei",
+        "message": 2005,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "account_id": {
+            "from": "client.account_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "order_id": {
+            "from": "vars.order_sys_no_text"
+          },
+          "clordno": {
+            "from": "vars.order_sys_no"
+          },
+          "security_id": {
+            "from": "request.security_id"
+          },
+          "market_id": 101,
+          "side": {
+            "from": "request.side"
+          },
+          "ord_type": {
+            "from": "request.order_type"
+          },
+          "price": {
+            "from": "request.order_price"
+          },
+          "order_qty": {
+            "from": "request.order_qty"
+          },
+          "ord_status": 2,
+          "exec_type": "F",
+          "last_qty": 2000,
+          "cum_qty": 2000,
+          "leaves_qty": 8000,
+          "exec_id": "1",
+          "last_px": 123400
+        }
+      },
+      "fill2": {
+        "protocol": "gewei",
+        "message": 2005,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "account_id": {
+            "from": "client.account_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "order_id": {
+            "from": "vars.order_sys_no_text"
+          },
+          "clordno": {
+            "from": "vars.order_sys_no"
+          },
+          "security_id": {
+            "from": "request.security_id"
+          },
+          "market_id": 101,
+          "side": {
+            "from": "request.side"
+          },
+          "ord_type": {
+            "from": "request.order_type"
+          },
+          "price": {
+            "from": "request.order_price"
+          },
+          "order_qty": {
+            "from": "request.order_qty"
+          },
+          "ord_status": 2,
+          "exec_type": "F",
+          "last_qty": 3000,
+          "cum_qty": 5000,
+          "leaves_qty": 5000,
+          "exec_id": "2",
+          "last_px": 123400
+        }
+      },
+      "fill3": {
+        "protocol": "gewei",
+        "message": 2005,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "account_id": {
+            "from": "client.account_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "order_id": {
+            "from": "vars.order_sys_no_text"
+          },
+          "clordno": {
+            "from": "vars.order_sys_no"
+          },
+          "security_id": {
+            "from": "request.security_id"
+          },
+          "market_id": 101,
+          "side": {
+            "from": "request.side"
+          },
+          "ord_type": {
+            "from": "request.order_type"
+          },
+          "price": {
+            "from": "request.order_price"
+          },
+          "order_qty": {
+            "from": "request.order_qty"
+          },
+          "ord_status": 3,
+          "exec_type": "F",
+          "last_qty": 5000,
+          "cum_qty": 10000,
+          "leaves_qty": 0,
+          "exec_id": "3",
+          "last_px": 123400
+        }
+      }
+    },
+    "rules": [
+      {
+        "id": "agw",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 3
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "agw_ok"
+          }
+        ],
+        "scope": "group",
+        "min_hits": 1
+      },
+      {
+        "id": "sync",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 5
+        },
+        "steps": [
+          {
+            "action": "replay"
+          }
+        ],
+        "scope": "group",
+        "min_hits": 1
+      },
+      {
+        "id": "account",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 800005
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "account_ok"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "98_heartbeat",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 0
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "98_heartbeat"
+          }
+        ],
+        "scope": "group"
+      },
+      {
+        "id": "fast_login",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "gewei",
+          "meta.message": 1001
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "fast_ok"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "fast_heartbeat",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "gewei",
+          "meta.message": 3
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "fast_heartbeat"
+          }
+        ],
+        "scope": "group"
+      },
+      {
+        "id": "order_flow",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "gewei",
+          "meta.message": 1003,
+          "request.qty_api100": 10000
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "order"
+          },
+          {
+            "action": "select",
+            "branches": [
+              {
+                "match": {
+                  "meta.kind": "message",
+                  "meta.message": 1004,
+                  "event.orig_clordno": {
+                    "from": "vars.order_sys_no"
+                  },
+                  "event.orig_client_seq_id": {
+                    "from": "request.client_seq_id"
+                  }
+                },
+                "steps": [
+                  {
+                    "action": "send",
+                    "template": "cancel"
+                  },
+                  {
+                    "action": "end"
+                  }
+                ]
+              },
+              {
+                "after_ms": 100,
+                "steps": [
+                  {
+                    "action": "send",
+                    "template": "fill1"
+                  },
+                  {
+                    "action": "select",
+                    "branches": [
+                      {
+                        "match": {
+                          "meta.kind": "message",
+                          "meta.message": 1004,
+                          "event.orig_clordno": {
+                            "from": "vars.order_sys_no"
+                          },
+                          "event.orig_client_seq_id": {
+                            "from": "request.client_seq_id"
+                          }
+                        },
+                        "steps": [
+                          {
+                            "action": "send",
+                            "template": "cancel"
+                          },
+                          {
+                            "action": "end"
+                          }
+                        ]
+                      },
+                      {
+                        "after_ms": 100,
+                        "steps": [
+                          {
+                            "action": "send",
+                            "template": "fill2"
+                          },
+                          {
+                            "action": "select",
+                            "branches": [
+                              {
+                                "match": {
+                                  "meta.kind": "message",
+                                  "meta.message": 1004,
+                                  "event.orig_clordno": {
+                                    "from": "vars.order_sys_no"
+                                  },
+                                  "event.orig_client_seq_id": {
+                                    "from": "request.client_seq_id"
+                                  }
+                                },
+                                "steps": [
+                                  {
+                                    "action": "send",
+                                    "template": "cancel"
+                                  },
+                                  {
+                                    "action": "end"
+                                  }
+                                ]
+                              },
+                              {
+                                "after_ms": 100,
+                                "steps": [
+                                  {
+                                    "action": "send",
+                                    "template": "fill3"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "min_hits": 1
+      }
+    ]
+  },
+  "api": {
+    "g1": {
+      "need_multi_cust": 0
+    }
+  },
+  "steps": [
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "start",
+        "id": "start"
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "operation": "start",
+        "result": 0
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "login",
+        "id": "c1",
+        "args": {
+          "fund_account_id": "F001",
+          "cust_id": "C001",
+          "branch_id": "B001",
+          "account_id": "A001",
+          "password": "test",
+          "client_req_no": 101
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "c1",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "login",
+        "fields.fund_account_id": "F001",
+        "fields.err_code": 0
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "order_insert",
+        "id": "order_insert",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "side": "1",
+          "order_type": "2",
+          "market_type": 101,
+          "security_id": "600000",
+          "order_price": 123400,
+          "order_qty": 10000,
+          "client_seq_id": 201
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "operation": "order_insert",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "order",
+        "fields.client_seq_id": 201
+      },
+      "capture": "order"
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "trade",
+        "fields.exec_qty": 2000
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "order_cancel",
+        "id": "order_cancel",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_seq_id": 201,
+          "client_req_no": 202,
+          "order_sys_no": {
+            "from": "vars.order.fields.order_sys_no"
+          }
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "operation": "order_cancel",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "cancel"
+      }
+    },
+    {
+      "action": "absent",
+      "match": {
+        "type": "trade"
+      },
+      "timeout_ms": 400
+    },
+    {
+      "action": "wait_server",
+      "match": {
+        "pending_required": 0
+      }
+    },
+    {
+      "action": "finish"
+    }
+  ]
+}

@@ -73,7 +73,7 @@ template <class K, class T> struct sort_cmp_pair {
  * @param[in] arr 待排序的向量（引用）
  *
  * @note 该函数会直接修改输入向量
- * @note 时间复杂度: O(n log n)，空间复杂度: O(1)
+ * @note 时间复杂度: gap 减半序列的希尔排序，最坏 O(n²)，无 O(n log n) 保证；空间复杂度: O(1)
  *
  * @example
  * @code
@@ -82,8 +82,8 @@ template <class K, class T> struct sort_cmp_pair {
  * @endcode
  */
 template <class T, class CMP> void lb_sort_func(std::vector<T> &arr) {
-  // 使用 size_t 避免 n > INT32_MAX 时 int32 截断；t >= 0 比较依赖有符号，
-  // 故 t/j 保留为带符号 long long，仅 n/d 用 size_t。
+  // 使用 size_t 避免 n > INT32_MAX 时 int32 截断；t >= 0 判定需要可为负，
+  // 故 t 用带符号 long long；i/j/d/n 均为 size_t，跨 gap 运算经 (long long) 显式转换。
   size_t n = arr.size();
   if (n < 2)
     return;
@@ -98,7 +98,7 @@ template <class T, class CMP> void lb_sort_func(std::vector<T> &arr) {
       tc = arr[i];
       //从gap位置开始，对每项i，比较该项之前的按gap跳的每项t
       //  若项t大于项i，则项t后移一个gap到项j
-      //  若项t小于等项i，则将项i插入此位置t。
+      //  若项t小于等项tc，则将tc插入项t的后一个gap位置（即当前j）。
       //遍历下一项i，
       //从而项i之前的项都小于等于项i
       while (t >= 0) {

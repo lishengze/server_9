@@ -15,7 +15,7 @@
 #include "g1trademsg.h"
 #include "link_timer_op.h"
 #include "mlog.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 #include "tcpdir_link.h"
 
 // 显式实例化需要的完整类型
@@ -38,9 +38,7 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log);
 
     int32 heart_interval = cfg.get_heartbeat_interval();
-    int32 max_fails = cfg.get_max_reconnect_count();
-    int32 check_interval = heart_interval / 2;
-    check_interval = check_interval == 0 ? 1 : check_interval;
+    int32 check_interval = heart_interval;
     int32 tcpuid = cfg.get_speed_engine_cpu();
 
     const char *solarflare_iface = cfg.get_solarflare_iface();
@@ -58,8 +56,8 @@ namespace lb_api
     }
 
     int32 once_recv_len = sizeof(trade_rtn) * 4;
-    ret = link_.init(log, tfst, solarflare_iface, LINK_TYPE_SPEED_TRADE, once_recv_len, heart_interval, max_fails);
-    if (ret < 0)
+    ret = link_.init(log, tfst, solarflare_iface, LINK_TYPE_SPEED_TRADE, once_recv_len, heart_interval);
+    if (ret != LBAPI_OK)
     {
       return ret;
     }
@@ -87,7 +85,7 @@ namespace lb_api
     }
 
     ret = timer_op_.init_timer(&link_, this, check_interval);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       error_log(tlh) << "init tcpdirect engine timer error,interval=" << check_interval << ",ret=" << ret << end_log;
       return LBAPI_ERR_TIMER_INIT;
@@ -239,7 +237,7 @@ namespace lb_api
     {
       // 个微柜台直连核心，不支持切换
       ret = link_.connect(recv_poll_num_, 0, NULL);
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         error_log(tlh) << "fast link connect to login error,branch_id=" << pmlog.branch_id
                        << ",fund_account=" << pmlog.fund_account_id << ",session=" << pmlog.session
@@ -249,8 +247,8 @@ namespace lb_api
       }
     }
 
-    int32 tlen = counter_->deal_cust_login(pmlog, log_buf, sizeof(log_buf));
-    if (tlen <= 0)
+    int32 tlen = 0;
+    if (counter_->deal_cust_login(tlen, pmlog, log_buf, sizeof(log_buf)) != 0)
     {
       return;
     }
@@ -302,7 +300,7 @@ namespace lb_api
   {
     lb_common::lb_log_hand tlh(log_);
     int32 ret = timer_op_.add_timer_poll(th);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       error_log(tlh) << "tcpdirect link add timer error,ret=" << ret << end_log;
       return LBAPI_ERR_ADD_TIMER;

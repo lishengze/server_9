@@ -4,8 +4,8 @@
  * @file wait_poll.h
  * @brief epoll事件轮询模块
  *
- * 提供基于epoll的事件轮询机制，支持单事件和多事件处理。
- * 包含事件操作基类、单事件轮询器和多事件轮询器。
+ * 提供基于epoll的事件轮询机制，支持多事件处理。
+ * 包含事件操作基类与多事件轮询器（wait_poll_multi；本文件无单事件轮询器实现）。
  *
  * 主要特性：
  * - 基于epoll的高性能事件轮询
@@ -97,12 +97,6 @@ public:
 };
 
 /**
- * @brief 单事件轮询器
- *
- * 管理单个epoll事件的轮询处理，适用于简单的事件处理场景
- */
-
-/**
  * @brief 多事件轮询器
  *
  * 管理多个epoll事件的轮询处理，支持动态添加和删除事件
@@ -124,7 +118,7 @@ private:
    * 该函数在多线程环境下安全，使用原子锁保护删除操作。
    *
    * @param[in] ipos 起始位置（通常为变更通知事件的位置）
-   * @param[in] wpos 结束位置（事件数组中的最后一个有效位置）
+   * @param[in] wpos 结束位置（**开区间上界**——扫描到 <wpos 为止；调用方通常传"最后一个待删下标+1"）
    */
   void del_wake(int32 ipos, int32 wpos);
 
@@ -173,7 +167,7 @@ public:
    * @brief 等待事件
    *
    * @param[in] waitms 等待超时时间（毫秒）
-   * @return int32 事件数量，负数表示错误
+   * @return int32 epoll_wait 原始计数——含内部 change_event 与已删除（ptr 置空跳过）条目，非纯业务事件数；负数表示错误
    */
   int32 wait(int32 waitms);
 

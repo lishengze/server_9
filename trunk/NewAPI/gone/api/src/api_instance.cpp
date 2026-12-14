@@ -28,7 +28,7 @@
 #endif
 
 #include <cstring>
-// 注：gcc 4.8.5 无 <stdatomic.h>；原子操作统一用 "matomic.h" 的 __atomic 内建（上方已包含）
+#include <stdatomic.h>
 
 namespace lb_api
 {
@@ -189,7 +189,7 @@ namespace lb_api
       tlog_que_size = 1024;
     int32 ret = log_.open_log(cfg.get_log_output_dir(), cfg.get_api_instance_name(), cfg.get_log_level(), 0,
                               tlog_que_size * 1024 * 1024);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       return LBAPI_ERR_LOG_INIT;
     }
@@ -197,31 +197,31 @@ namespace lb_api
     // 2. 初始化回调管理器
     ret = cb_mgr_.init(&log_, cb, cfg.get_callback_mode(), cfg.get_callback_thread_cpu(),
                        cfg.get_callback_queue_size_mb(), cfg.get_callback_wait_ms());
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       return ret;
     }
 
     // 3. 初始化柜台
     ret = fast_.init(cfg, &cb_mgr_, &log_);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       return ret;
     }
     ret = c98_.init(cfg, &cb_mgr_, &log_);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       return ret;
     }
 
     // 4. 初始化引擎
     ret = fast_engine_.init(cfg, &fast_, &log_);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       return ret;
     }
     ret = multi_engine_.init(cfg, &fast_, &log_, &c98_);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       return ret;
     }
@@ -285,41 +285,41 @@ namespace lb_api
     {
       // 1. cb 管理器 (仅 queued 模式)
       ret = cb_mgr_.start();
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         break;
       }
 
       // 2. 添加极速链接定时到multi engine 线程中监听
       ret = fast_engine_.add_timer_poll(multi_engine_.get_thread());
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         break;
       }
 
       // 3. 98 链接同步连接 (仅建链, 不收发)
       ret = multi_engine_.connect_98agw();
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         break;
       }
 
       // 4. multi 引擎 (异步启动 epoll 线程, 接管 98 + 极速GW 链接的 IO)
       ret = multi_engine_.start();
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         break;
       }
 
       // 5. fast 引擎 (异步启动业务 epoll 线程, 接管极速业务链接的 IO)
       ret = fast_engine_.start();
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         break;
       }
     } while (false);
 
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       // 失败回退: 逆序回退已启动模块 (各成员 stop 为回退接口: 未启动为 no-op,
       // 已启动仅停线程/关已建链接, 不销毁 init 资源); 复位 have_start, 允许重试
@@ -386,14 +386,28 @@ namespace lb_api
   template <class TF, class TE>
   int32 api_impl<TF, TE>::login(const LoginReq &req)
   {
+    lb_common::lb_log_hand tlh(&log_);
+    info_log(tlh) << "client login req,cust=" << req.cust_id.data()
+                  << ",acc=" << req.fund_account_id.data() << "/" << req.branch_id.data()
+                  << ",account_id=" << req.account_id.data() << ",order_way=" << req.order_way_ext[0]
+                  << ",client_req_no=" << req.client_req_no << ",where=api_impl::login:entry" << end_log;
+
     if (req.branch_id[0] == '\0' || req.fund_account_id[0] == '\0')
     {
+      error_log(tlh) << "client login req invalid param,cust=" << req.cust_id.data()
+                     << ",acc=" << req.fund_account_id.data() << "/" << req.branch_id.data()
+                     << ",account_id=" << req.account_id.data() << ",client_req_no=" << req.client_req_no
+                     << ",err=" << LBAPI_ERR_INVALID_PARAM << ",where=api_impl::login:branch/fund-empty" << end_log;
       return LBAPI_ERR_INVALID_PARAM;
     }
     // 1. agw 同步登录 (deal_agw_login 内部幂等: 已登录成功直接返回 OK, 在途等待首者结果)
     int32 ret = c98_.deal_agw_login();
     if (ret != LBAPI_OK)
     {
+      error_log(tlh) << "client login agw failed,cust=" << req.cust_id.data()
+                     << ",acc=" << req.fund_account_id.data() << "/" << req.branch_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::login:deal_agw_login" << end_log;
       return ret;
     }
 
@@ -434,13 +448,13 @@ namespace lb_api
     lb_common::lb_log_hand tlh(&log_);
 
     int32_t ret = fast_.deal_logout_req(req);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       return ret;
     }
 
     ret = c98_.deal_logout_req(req);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       return ret;
     }
@@ -463,7 +477,16 @@ namespace lb_api
     if (ret == LBAPI_ERR_UNSUPPORTED_OP || ret == LBAPI_ERR_COUNTER_OFFLINE)
     {
       // 降级到 98
-      return c98_.deal_order_req(req);
+      ret = c98_.deal_order_req(req);
+    }
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client order_insert fail,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",type=" << static_cast<int>(req.order_type)
+                     << ",px=" << req.order_price << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << ret << ",where=api_impl::order_insert" << end_log;
     }
     return ret;
   }
@@ -477,12 +500,41 @@ namespace lb_api
   {
     if (req.order_sys_no == 0 && req.client_seq_id == 0)
     {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client order_cancel invalid param,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id << ",err=" << LBAPI_ERR_INVALID_PARAM
+                     << ",where=api_impl::order_cancel:no-keys" << end_log;
       return LBAPI_ERR_INVALID_PARAM;
     }
     int32 ret = fast_.deal_cancel_req(req);
     if (ret == LBAPI_ERR_UNSUPPORTED_OP || ret == LBAPI_ERR_COUNTER_OFFLINE)
     {
-      return c98_.deal_cancel_req(req);
+      ret = c98_.deal_cancel_req(req);
+    }
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client order_cancel fail,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id << ",err=" << ret
+                     << ",where=api_impl::order_cancel" << end_log;
+    }
+    return ret;
+  }
+
+  template <class TF, class TE>
+  int32 api_impl<TF, TE>::fund_transfer(const BTFundTransferReq &req)
+  {
+    int32 ret = c98_.deal_fund_transfer(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client fund_transfer fail,op=fund_transfer,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",direction=" << static_cast<int>(req.direction) << ",fund_amount=" << req.fund_amount
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::fund_transfer" << end_log;
     }
     return ret;
   }
@@ -491,64 +543,172 @@ namespace lb_api
   template <class TF, class TE>
   int32 api_impl<TF, TE>::order_query(const OrderQueryReq &req)
   {
-    return c98_.deal_order_query(req);
+    int32 ret = c98_.deal_order_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=order_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::order_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::order_batch_query(const OrderBatchQueryReq &req)
   {
-    return c98_.deal_order_batch_query(req);
+    int32 ret = c98_.deal_order_batch_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=order_batch_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::order_batch_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::trade_query(const TradeQueryReq &req)
   {
-    return c98_.deal_trade_query(req);
+    int32 ret = c98_.deal_trade_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=trade_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::trade_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::trade_batch_query(const TradeBatchQueryReq &req)
   {
-    return c98_.deal_trade_batch_query(req);
+    int32 ret = c98_.deal_trade_batch_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=trade_batch_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::trade_batch_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::fund_query(const FundQueryReq &req)
   {
-    return c98_.deal_fund_query(req);
+    int32 ret = c98_.deal_fund_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=fund_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::fund_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::position_query(const PositionQueryReq &req)
   {
-    return c98_.deal_position_query(req);
+    int32 ret = c98_.deal_position_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=position_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::position_query" << end_log;
+    }
+    return ret;
   }
 
   // 6 个扩展查询 (98 柜台扩展查询消息集, 均走 98, 极速柜台无查询接口)
   template <class TF, class TE>
   int32 api_impl<TF, TE>::max_order_qty_query(const MaxOrderQtyQueryReq &req)
   {
-    return c98_.deal_max_order_qty_query(req);
+    int32 ret = c98_.deal_max_order_qty_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=max_order_qty_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::max_order_qty_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::total_fund_asset_query(const TotalFundAssetQueryReq &req)
   {
-    return c98_.deal_total_fund_asset_query(req);
+    int32 ret = c98_.deal_total_fund_asset_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=total_fund_asset_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::total_fund_asset_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::fund_maxdraw_query(const FundMaxdrawQueryReq &req)
   {
-    return c98_.deal_fund_maxdraw_query(req);
+    int32 ret = c98_.deal_fund_maxdraw_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=fund_maxdraw_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::fund_maxdraw_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::cust_margin_avl_query(const CustMarginAvlQueryReq &req)
   {
-    return c98_.deal_cust_margin_avl_query(req);
+    int32 ret = c98_.deal_cust_margin_avl_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=cust_margin_avl_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::cust_margin_avl_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::asset_debts_query(const AssetDebtsQueryReq &req)
   {
-    return c98_.deal_asset_debts_query(req);
+    int32 ret = c98_.deal_asset_debts_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=asset_debts_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::asset_debts_query" << end_log;
+    }
+    return ret;
   }
   template <class TF, class TE>
   int32 api_impl<TF, TE>::credit_max_order_qty_query(const CreditMaxOrderQtyQueryReq &req)
   {
-    return c98_.deal_credit_max_order_qty_query(req);
+    int32 ret = c98_.deal_credit_max_order_qty_query(req);
+    if (ret != LBAPI_OK)
+    {
+      lb_common::lb_log_hand tlh(&log_);
+      error_log(tlh) << "client query fail,op=credit_max_order_qty_query,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",cust=" << req.cust_id.data()
+                     << ",client_req_no=" << req.client_req_no << ",err=" << ret
+                     << ",where=api_impl::credit_max_order_qty_query" << end_log;
+    }
+    return ret;
   }
 
   // ---- 构造 / 析构 (基类 api_interface 已有默认实现) ----

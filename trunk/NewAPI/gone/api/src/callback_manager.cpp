@@ -27,7 +27,7 @@ namespace lb_api
     if (mode_ == callback_mode::queued)
     {
       have_que = 1;
-      int64_t buf_size = lb_common::que_mth_buf::need_buf_size(queue_bytes);
+      int64_t buf_size = lb_common::que_seq_buf::need_buf_size(queue_bytes);
       int32_t ret = cb_queue_.init(buf_size);
       if (ret != 0)
       {
@@ -337,6 +337,32 @@ namespace lb_api
     head->type = cb_event_type::fund_query;
     head->data_len = data_len;
     *reinterpret_cast<CustFundInfo *>(data + sizeof(cb_event_head)) = info;
+    write_cmt(pos, total_len);
+    trigger();
+  }
+
+  void callback_manager::on_fund_transfer_rsp(const BTFundTransferRsp &rsp)
+  {
+    if (mode_ == callback_mode::direct)
+    {
+      user_callback_->on_fund_transfer_rsp(rsp);
+      return;
+    }
+    int32_t data_len = sizeof(BTFundTransferRsp);
+    int32_t total_len = sizeof(cb_event_head) + data_len;
+    char *data;
+    int64_t pos = write_get(data, total_len);
+    if (pos <= 0)
+    {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "cb_queue enqueue fail,event=fund_transfer_rsp,ret=" << pos
+                     << ",fund_account_id=" << rsp.fund_account_id.data() << ",err_code=" << rsp.err_code << end_log;
+      return;
+    }
+    cb_event_head *head = reinterpret_cast<cb_event_head *>(data);
+    head->type = cb_event_type::fund_transfer_rsp;
+    head->data_len = data_len;
+    *reinterpret_cast<BTFundTransferRsp *>(data + sizeof(cb_event_head)) = rsp;
     write_cmt(pos, total_len);
     trigger();
   }
@@ -761,6 +787,12 @@ namespace lb_api
       {
         const CreditMaxOrderQtyInfo &info = *reinterpret_cast<const CreditMaxOrderQtyInfo *>(event_data);
         user_callback_->on_credit_max_order_qty_query_ans(info);
+        break;
+      }
+      case cb_event_type::fund_transfer_rsp:
+      {
+        const BTFundTransferRsp &rsp = *reinterpret_cast<const BTFundTransferRsp *>(event_data);
+        user_callback_->on_fund_transfer_rsp(rsp);
         break;
       }
       case cb_event_type::link_status:

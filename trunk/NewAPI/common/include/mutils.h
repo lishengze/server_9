@@ -61,9 +61,9 @@ namespace lb_common
 		static int32 str_format(char *dst, int32 dst_size);
 
 		/**
-		 * @brief 格式化字符串
+		 * @brief 格式化字符串（安全版）
 		 *
-		 * 将字符串中无效字符后的位置设为\0,保证一定存在\0结束，并可能截断src
+		 * 将格式化结果写入 dst，保证一定存在\0结束，超长时截断内容
 		 *
 		 * @param[in,out] dst 目标字符串
 		 * @param[in] dst_size 缓冲区大小
@@ -129,7 +129,8 @@ namespace lb_common
 		/**
 		 * @brief 获取CPU时间戳计数器（RDTSC）
 		 *
-		 * @return CPU周期数
+		 * @return x86_64 = TSC 周期数；aarch64 = CNTPCT_EL0 固定频率物理计数器
+		 *         （非 CPU 周期——按 cpu_freq 换算 ns 的公式仅在 x86_64 成立）
 		 */
 		static uint64 get_rdtsc();
 

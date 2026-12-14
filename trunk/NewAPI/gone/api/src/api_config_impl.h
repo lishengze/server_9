@@ -83,8 +83,6 @@ public:
   int32_t get_recv_poll_num() const { return recv_poll_num_; }
   /// 获取心跳间隔(秒)
   int32_t get_heartbeat_interval() const { return heartbeat_interval_; }
-  /// 获取最大重连次数 (0=无限)
-  int32_t get_max_reconnect_count() const { return max_reconnect_count_; }
   /// 获取极速引擎 CPU 亲和 (-1=不绑定)
   int32_t get_speed_engine_cpu() const { return speed_engine_cpu_; }
   /// 获取管理引擎 CPU 亲和 (-1=不绑定)
@@ -139,7 +137,6 @@ private:
   int32_t send_poll_num_;           ///< 发送轮询批量数(默认: 6, 配置<=0时取默认)
   int32_t recv_poll_num_;           ///< 接收轮询批量数(默认: 4, 配置<=0时取默认)
   int32_t heartbeat_interval_;      ///< 心跳间隔秒数(默认: 5)
-  int32_t max_reconnect_count_;     ///< 最大重连次数(默认: 0=无限)
   int32_t speed_engine_cpu_;        ///< 极速引擎CPU亲和(默认: -1)
   int32_t mgmt_engine_cpu_;         ///< 管理引擎CPU亲和(默认: -1)
   int32_t callback_thread_cpu_;     ///< 回调线程CPU亲和(默认: -1)

@@ -20,9 +20,9 @@
 #include "g1msghead.h"
 #include "g1trademsg.h"
 #include "hash_comm.h"
-#include "hash_map_mth.h"
+#include "hashmap_alloc.h"
 #include "mlog.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -46,46 +46,35 @@ namespace lb_api
     uint16 board_no;
     uint16 user_id;
 
+    /// 现实操作：无（未初始化空键，成员由后续赋值/构造填写）
     fpga_fundacc_index() {};
-    /// 拷贝构造 (按 64-bit 块复制, 避免逐字节)
-    fpga_fundacc_index(const fpga_fundacc_index &src)
-    {
-      board_no = src.board_no;
-      user_id = src.user_id;
-    }
+    /// 现实操作：无（按板卡号+用户号组装索引键）
     fpga_fundacc_index(uint16 tno, uint16 tid)
     {
       board_no = tno;
       user_id = tid;
     }
-    /// 拷贝赋值
-    fpga_fundacc_index &operator=(const fpga_fundacc_index &src)
-    {
-      board_no = src.board_no;
-      user_id = src.user_id;
-      return *this;
-    }
     /// 相等比较 (按 64-bit 块)
+    /// 现实操作：无（索引键等值判定）
     bool operator==(const fpga_fundacc_index &src) const
     {
       if (board_no == src.board_no && user_id == src.user_id)
         return true;
       return false;
     }
-    /// 析构
-    ~fpga_fundacc_index() {};
   };
   /// 现实对象：无（索引键哈希函子，纯机制）
   struct fpga_fundacc_index_hash
   {
-    uint32_t operator()(const fpga_fundacc_index &key) const noexcept { return ((key.board_no << 5) | key.user_id); }
+    /// 现实操作：无（把板卡号+用户号折成哈希桶下标）
+    uint32_t operator()(const fpga_fundacc_index &key) const noexcept { return ((key.board_no << 7) | key.user_id); }
   };
 
   /// FPGA 多客户 hash map (fund_account_id + branch_id -> fpga_cust_info 指针)
-  using fpga_client_map_acc = lb_common::hash_map_mth<60, fpga_fundacc_key, fpga_cust_info *, fpga_fundacc_hash>;
+  using fpga_client_map_acc = lb_common::hashmap_alloc<fpga_fundacc_key, fpga_cust_info *, fpga_fundacc_hash, 131>;
   /// FPGA 多客户 hash map (boardno + user_id -> fpga_cust_info 指针)
   using fpga_client_map_index =
-      lb_common::hash_map_mth<60, fpga_fundacc_index, fpga_cust_info *, fpga_fundacc_index_hash>;
+      lb_common::hashmap_alloc<fpga_fundacc_index, fpga_cust_info *, fpga_fundacc_index_hash, 131>;
   /// FPGA 网关模式柜台 (多客户)
   /// 现实对象：fpga 硬件极速柜台（网关模式多客户，经 GW 链接的报文组包/解析）
   class fpga_counter_gateway : public fpga_counter_base
@@ -99,10 +88,10 @@ namespace lb_api
     int32 init(const api_config_impl &cfg, callback_manager *cb, lb_common::lb_log *log);
     /// api instance 调用，init 中 (网关模式无独立 trade 链接, 此处为 no-op)
     /// 现实操作：无（网关模式无独立 trade 链接，接口仅为引擎模板对齐）
-    void init_trade(lb_common::que_mth_buf *que, link_engine_outop *link_outop) {}
+    void init_trade(lb_common::que_ccw_buf *que, link_engine_outop *link_outop) {}
     /// api instance 调用，init 中 (注入 gw 链接队列与回调)
     /// 现实操作：注入 fpga GW 链接发送队列与引擎操作出口
-    void init_gateway(lb_common::que_mth_buf *que, link_engine_outop *link_outop)
+    void init_gateway(lb_common::que_ccw_buf *que, link_engine_outop *link_outop)
     {
       gw_send_queue_ = que;
       gw_eng_op_ = link_outop;
@@ -130,9 +119,9 @@ namespace lb_api
     void deal_send_error(char *msg_buf, int32 msg_len, int16 link_type, int32 err_ret);
 
     /// engine 调用，处理账户登陆事件
-    /// 成功返回消息长度，含消息头，0-不需重复登陆,<0 出错
-    /// 现实操作：对客户登录事件的 fpga 网关代登录报单（组包）
-    int32 deal_cust_login(const acc_login_event_info &req, char *o_buf, int32 buf_len);
+    /// 成功返回 0, 非 0 出错
+    /// 现实操作：对客户登录事件的个微柜台登录报单（组包）
+    int32 deal_cust_login(int32 &o_msglen, const acc_login_event_info &req, char *o_buf, int32 buf_len);
 
     /// engine 调用，账户登陆同步失败时回调通知客户
     /// 现实操作：对登录阶段失败事件的失败回调
@@ -190,11 +179,11 @@ namespace lb_api
                           const char *fund_account_id, int32 fund_len);
 
   private:
-    lb_common::que_mth_buf *gw_send_queue_ = nullptr; ///< gw 链接发送队列
+    lb_common::que_ccw_buf *gw_send_queue_ = nullptr; ///< gw 链接发送队列
     link_engine_outop *gw_eng_op_ = nullptr;          ///< 98链接引擎导出的链接相关操作 (gw 链接)
     // ---- 多客户存储 ----
-    fpga_client_map_acc client_map_;            ///< 资金账号+分支机构 ->  user_id+board_no, 发送查询（参数needlock=1, 与引擎线程insert并发）
-    fpga_client_map_index clients_;             ///< boardno+userid -> fpga_cust_info 指针，接收查询用（参数needlock=1）
+    fpga_client_map_acc client_map_;            ///< 资金账号+分支机构 ->  user_id+board_no；用户线程 find_mth 读锁查，引擎线程 insert_mth 写
+    fpga_client_map_index clients_;             ///< boardno+userid -> fpga_cust_info 指针；引擎线程自用无锁 find（与唯一写者同线程），用户线程走 find_mth
     std::vector<fpga_cust_info *> clients_vec_; ///< 仅用于回收
   };
 

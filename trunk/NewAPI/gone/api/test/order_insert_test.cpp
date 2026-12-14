@@ -47,12 +47,12 @@ static void fpga_rejects_unsupported_orders()
   req.order_type = '2';
   req.order_price = 10000;
   req.order_qty = 10000;
-  expect(counter.deal_order_req(req) == -3, "FPGA ETF goes to fallback, even before login");
+  expect(counter.deal_order_req(req) == LBAPI_ERR_UNSUPPORTED_OP, "FPGA ETF goes to fallback, even before login");
   req.side = '1';
   req.order_type = '1';
-  expect(counter.deal_order_req(req) == -2, "FPGA market buy fails by type, without fallback");
+  expect(counter.deal_order_req(req) == LBAPI_ERR_UNSUPPORTED_TYPE, "FPGA market buy fails by type, without fallback");
   req.market_type = 109;
-  expect(counter.deal_order_req(req) == -3, "BSE market buy is unsupported business on FPGA");
+  expect(counter.deal_order_req(req) == LBAPI_ERR_UNSUPPORTED_OP, "BSE market buy is unsupported business on FPGA");
 }
 
 // 外部柜台报文与发送队列是测试边界；真实柜台对象、登录缓存和回调管理器全部参与。
@@ -105,7 +105,7 @@ static void receive98(counter98 &counter, mp::RootPacket &msg)
          "98 consumes complete incoming message");
 }
 
-static std::vector<char> take_packet(lb_common::que_mth_buf &queue)
+static std::vector<char> take_packet(lb_common::que_ccw_buf &queue)
 {
   char *data = nullptr;
   auto pos = queue.read_get(data);
@@ -117,7 +117,7 @@ static std::vector<char> take_packet(lb_common::que_mth_buf &queue)
   return bytes;
 }
 
-static void login98(counter98 &counter, lb_common::que_mth_buf &queue, int16_t market)
+static void login98(counter98 &counter, lb_common::que_ccw_buf &queue, int16_t market)
 {
   counter.deal_link_connect(LINK_TYPE_98, 0);
   lb_counter98::AgwMsgLogin agw;
@@ -128,7 +128,9 @@ static void login98(counter98 &counter, lb_common::que_mth_buf &queue, int16_t m
   std::strcpy(login.account_id, "ACCOUNT");
   login.user_origin = 1;
   char buf[4096];
-  expect(counter.deal_cust_login(login, buf, sizeof(buf)) > 0, "98 accepts customer login event");
+  int32 login_len = 0;
+  expect(counter.deal_cust_login(login_len, login, buf, sizeof(buf)) == 0 && login_len > 0,
+         "98 accepts customer login event");
   lb_counter98::AgwMsgCustLoginResp response;
   text_field(response.cust_id, "CUSTOMER");
   response.fund_account_array.emplace_back();
@@ -143,7 +145,7 @@ static void login98(counter98 &counter, lb_common::que_mth_buf &queue, int16_t m
 }
 
 template <typename Message>
-static Message sends98(counter98 &counter, lb_common::que_mth_buf &queue,
+static Message sends98(counter98 &counter, lb_common::que_ccw_buf &queue,
                        order_test_callback &callback, OrderReq req,
                        uint32_t message_id, uint8_t business, char side, char wire_type = '2')
 {
@@ -163,12 +165,12 @@ static Message sends98(counter98 &counter, lb_common::que_mth_buf &queue,
          "quantity, price and client sequence retain their units and identity");
   expect(std::string(msg.account_id.data(), 7) == "ACCOUNT", "98 gets shareholder account from login");
   size_t count = callback.orders.size();
-  counter.deal_send_error(bytes.data(), bytes.size(), LINK_TYPE_98, -29);
+  counter.deal_send_error(bytes.data(), bytes.size(), LINK_TYPE_98, LBAPI_ERR_SEND_MSG);
   expect(callback.orders.size() == count + 1, "every 98 business reports an asynchronous send failure");
   if (callback.orders.size() != count)
   {
     const auto &r = callback.orders.back();
-    expect(r.side == req.side && r.err_code == -29 && r.order_status == 8,
+    expect(r.side == req.side && r.err_code == LBAPI_ERR_SEND_MSG && r.order_status == 8,
            "98 failed send restores API side and reports rejection");
   }
   return msg;
@@ -217,7 +219,7 @@ static void all_98_businesses(int16_t market)
   cfg.set_attr(config_name::counter98_mode, int32_t(1));
   counter98 counter;
   counter.init(cfg, &callbacks, &log);
-  lb_common::que_mth_buf queue;
+  lb_common::que_ccw_buf queue;
   queue.init(1024 * 1024);
   link_engine_outop output;
   counter.init_gateway(&queue, &output);
@@ -253,8 +255,9 @@ static void all_98_businesses(int16_t market)
   if (market == 102)
     sends98<AgwMsgCashAuctionOrder>(counter, queue, cb, order('1', 109), 100101, 1, '1');
   else
-    expect(counter.deal_order_req(order('1', 109)) == -3, "Shanghai instance rejects BSE");
-  expect(counter.deal_order_req(order('1', market == 101 ? 102 : 101)) == -1, "wrong instance market is rejected");
+    expect(counter.deal_order_req(order('1', 109)) == LBAPI_ERR_UNSUPPORTED_OP, "Shanghai instance rejects BSE");
+  expect(counter.deal_order_req(order('1', market == 101 ? 102 : 101)) == LBAPI_ERR_INVALID_PARAM,
+         "wrong instance market is rejected");
   reports98<AgwMsgCashAuctionTradeER>(counter, cb, 1, '1', '1', 1);
   reports98<AgwMsgRepoAuctionTradeER>(counter, cb, 2, '3', '3', 3);
   reports98<AgwMsgPledgeInOrOutTradeER>(counter, cb, 19, 'H', 'H', 5);
@@ -266,8 +269,8 @@ static void all_98_businesses(int16_t market)
   const auto orders_before_ack = cb.orders.size();
   receive98(counter, ack);
   expect(cb.orders.size() == orders_before_ack + 1 && cb.orders.back().side == 'V' &&
-             cb.orders.back().order_type == 0,
-         "order acknowledgment restores side and leaves type unset");
+             cb.orders.back().order_type == ORDER_TYPE_BFZY,
+         "order acknowledgment restores side and maps ord_type 'U' to API 本方最优");
   AgwMsgExtQueryResultOrder orders;
   orders.order_array.emplace_back();
   orders.order_array.back().business_type = 14;
@@ -285,8 +288,10 @@ static void all_98_businesses(int16_t market)
   expect(!cb.queried_trades.empty() && cb.queried_trades.back().side == 'U',
          "trade query restores API side");
   expect(cb.errors.empty(), "supported 98 business messages cause no protocol-error events");
-  expect(counter.deal_order_req(order('X', market)) == -3, "unconfirmed sell-to-repay is explicitly unsupported");
-  expect(counter.deal_order_req(order('0', market)) == -3, "query-all is not a trading operation");
+  expect(counter.deal_order_req(order('X', market)) == LBAPI_ERR_UNSUPPORTED_OP,
+         "unconfirmed sell-to-repay is explicitly unsupported");
+  expect(counter.deal_order_req(order('0', market)) == LBAPI_ERR_UNSUPPORTED_OP,
+         "query-all is not a trading operation");
 }
 
 static void gewei_businesses()
@@ -301,9 +306,10 @@ static void gewei_businesses()
   gw_counter_direct counter;
   counter.init(cfg, &callbacks, &log);
   for (char side : {'3','4','9','H','I','S','T','U','V','W','X','0'})
-    expect(counter.deal_order_req(order(side,102)) == -3, "gewei rejects unsupported business before connection check");
-  expect(counter.deal_order_req(order('1',109)) == -3, "gewei BSE goes to 98");
-  lb_common::que_mth_buf queue;
+    expect(counter.deal_order_req(order(side,102)) == LBAPI_ERR_UNSUPPORTED_OP,
+           "gewei rejects unsupported business before connection check");
+  expect(counter.deal_order_req(order('1',109)) == LBAPI_ERR_UNSUPPORTED_OP, "gewei BSE goes to 98");
+  lb_common::que_ccw_buf queue;
   queue.init(1024*1024);
   link_engine_outop output;
   counter.init_trade(&queue,&output);
@@ -312,7 +318,9 @@ static void gewei_businesses()
   std::strcpy(login.fund_account_id,"FUND");
   login.user_origin=1;
   char loginbuf[4096];
-  expect(counter.deal_cust_login(login,loginbuf,sizeof(loginbuf))>0,"gewei login starts through public event entry");
+  int32 login_len = 0;
+  expect(counter.deal_cust_login(login_len,login,loginbuf,sizeof(loginbuf))==0 && login_len>0,
+         "gewei login starts through public event entry");
   gw_message::LogOnAns answer;
   answer.reset();
   text_field(answer.fund_account_id,"FUND");
@@ -325,15 +333,23 @@ static void gewei_businesses()
   for(size_t i=0;i<bytes.size()-4;++i) sum+=static_cast<unsigned char>(bytes[i]);
   sum=htonl(sum%256); std::memcpy(bytes.data()+bytes.size()-4,&sum,4);
   counter.deal_recv_msg(bytes.data(),bytes.size(),LINK_TYPE_SPEED_TRADE);
+  // 深市(102): 现金侧支持 FIX/BFZY/DFZY/FAK/FOK; JDSC/JDSZ 无对应返回 UNSUPPORTED_TYPE
+  for (char bad : {ORDER_TYPE_JDSC, ORDER_TYPE_JDSZ})
+  {
+    auto bad_req = order('1', 102);
+    bad_req.order_type = bad;
+    expect(counter.deal_order_req(bad_req) == LBAPI_ERR_UNSUPPORTED_TYPE,
+           "SZ gewei rejects cash order type with no FTE mapping");
+  }
+  const char sz_supported[] = {ORDER_TYPE_FIX, ORDER_TYPE_BFZY, ORDER_TYPE_DFZY, ORDER_TYPE_FAK, ORDER_TYPE_FOK};
   for (char side : {'1', '2', 'D', 'E'})
   {
     const bool etf = side == 'D' || side == 'E';
-    const char first_type = etf ? ORDER_TYPE_FIX : ORDER_TYPE_JDSC;
-    const char last_type = etf ? ORDER_TYPE_FIX : ORDER_TYPE_FOK;
-    for (char type = first_type; type <= last_type; ++type)
+    const size_t n_types = etf ? 1u : sizeof(sz_supported) / sizeof(sz_supported[0]);
+    for (size_t ti = 0; ti < n_types; ++ti)
     {
       auto req = order(side, 102);
-      req.order_type = type;
+      req.order_type = etf ? ORDER_TYPE_FIX : sz_supported[ti];
       const auto ret = counter.deal_order_req(req);
       expect(ret == 0, "gewei supported business enqueues request");
       if (ret != 0) return;
@@ -347,12 +363,13 @@ static void gewei_businesses()
       body.reset();
       body.decode(sent.data() + 8, head.msg_len);
       expect(body.side == side, "gewei passes the requested side");
-      if (!etf)
-        expect(body.order_type == type, "gewei passes the API cash order type");
+      // 下发报文字段为 FTE 映射后的市价类型; 深市(102): FIX/本方最优/对手最优/IOC/FOK -> '1'..'5'
+      const char fte_expect = etf ? '1' : static_cast<char>('1' + ti);
+      expect(body.order_type == fte_expect, "gewei passes FTE-mapped order type for SZ");
       expect(body.order_price == req.order_price && body.order_qty == req.order_qty,
              "gewei passes price and quantity unchanged");
       auto count = cb.orders.size();
-      counter.deal_send_error(sent.data(), sent.size(), LINK_TYPE_SPEED_TRADE, -29);
+      counter.deal_send_error(sent.data(), sent.size(), LINK_TYPE_SPEED_TRADE, LBAPI_ERR_SEND_MSG);
       expect(cb.orders.size() == count + 1 && cb.orders.back().side == side,
              "gewei send failure covers ETF and cash");
     }
@@ -381,9 +398,10 @@ static void api_routes_orders(int16_t market, counter_type kind, bool multi)
   {
     auto req = order('1', market);
     req.order_type = '1';
-    expect(api->order_insert(req) == -2, "API returns FPGA market order type error");
+    expect(api->order_insert(req) == LBAPI_ERR_UNSUPPORTED_TYPE, "API returns FPGA market order type error");
   }
-  expect(api->order_insert(order('1', 109)) == (market == 102 ? -22 : -3),
+  expect(api->order_insert(order('1', 109)) == (market == 102 ? LBAPI_ERR_LINK_DISCONNECTED
+                                                         : LBAPI_ERR_UNSUPPORTED_OP),
          "BSE buy checks connection in Shenzhen and is unsupported in Shanghai");
   api_interface::release_instance(api);
 }

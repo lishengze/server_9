@@ -12,8 +12,8 @@
 //
 // 二、与 FTE 服务端的一致性
 //   - 本文件（命名空间 gw_message::*）与服务端所用 gw_external_message.h
-//     （命名空间 message::*）的 #pragma pack(1) 内存布局一致
-//     （sizeof(LogOnReq)=1230、sizeof(TradeOrderER)=324 等已实测一致）。
+//     （命名空间 message::*）的 #pragma pack(1) 内存布局、字节序约定完全一致，
+//     数据可互通（如 sizeof(LogOnReq)=1230、sizeof(TradeOrderER)=324 等已实测一致）。
 //   - 字节序：线上为混合形态 —— 8 字节报文头大端(网络序)，
 //     消息体多字节字段按主机序(小端)直通收发（FTE 服务端 x86 构建、体字段经
 //     FTE_MEMCOPY 原样 memcpy 不做字节序转换）。

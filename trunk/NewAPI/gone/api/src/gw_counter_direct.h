@@ -27,7 +27,7 @@
 #include "gw_login_cache.h"
 #include "matomic.h"
 #include "mlog.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 
 #include <array>
 #include <cstdint>
@@ -62,13 +62,13 @@ namespace lb_api
     /// 现实操作：对个微柜台对象的初始化（配置/回调/日志注入，按 need_multi_cust 配置设单/多客户模式）
     int32 init(const api_config_impl &cfg, callback_manager *cb, lb_common::lb_log *log);
     /// 现实操作：注入极速柜台发送队列与引擎操作出口
-    void init_trade(lb_common::que_mth_buf *que, link_engine_outop *link_outop)
+    void init_trade(lb_common::que_ccw_buf *que, link_engine_outop *link_outop)
     {
       trade_send_queue_ = que;
       trade_eng_op_ = link_outop;
     }
     /// 现实操作：无（个微无网关链接，接口仅为引擎模板对齐）
-    void init_gateway(lb_common::que_mth_buf *que, link_engine_outop *heart_op) {}
+    void init_gateway(lb_common::que_ccw_buf *que, link_engine_outop *heart_op) {}
 
     /// api instance 调用，统一处理沪深买卖和 ETF 申赎委托
     /// 若返回柜台离线错误，让上层重新路由到98柜台
@@ -92,9 +92,9 @@ namespace lb_api
 
     /// engine 调用，处理账户登陆事件 (多账户: 凭据暂存/刷新后按该账户 log_gw 状态机
     /// 幂等/合并/占位发送; 内部重登(user_origin=0)在 OK 态重发)
-    /// 成功返回消息长度 (含消息头与校验和), 0-不需重复登陆, <0 出错
+    /// 成功返回 0, 非 0 出错
     /// 现实操作：对客户登录事件的个微柜台登录报单（组包）
-    int32 deal_cust_login(const acc_login_event_info &req, char *o_buf, int32 buf_len);
+    int32 deal_cust_login(int32 &o_msglen, const acc_login_event_info &req, char *o_buf, int32 buf_len);
 
     /// 引擎同步阶段失败时回调
     /// 现实操作：对登录同步阶段失败的该账户在途清理与失败回调
@@ -220,7 +220,7 @@ namespace lb_api
     int16 trade_link_connect_ = 0; ///< 极速链接状态:0-未链接/断开, 1-已链接
     int16 market_type = 0;         ///< 市场
 
-    lb_common::que_mth_buf *trade_send_queue_ = nullptr; ///< 极速柜台发送队列
+    lb_common::que_ccw_buf *trade_send_queue_ = nullptr; ///< 极速柜台发送队列
 
     GwLoginCache login_cache_; ///< 已登录账户缓存 (本柜台专属, 见 gw_login_cache.h)
 

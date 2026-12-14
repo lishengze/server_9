@@ -63,7 +63,7 @@ struct ini_key_pair {
  * - 注释行以 ; 或 # 开头
  * - 键值对格式: key = value
  * - 列表值: key = val1, val2, val3
- * - 字符串值中的空格会被保留
+ * - 字符串值经 trim：首尾空白被剥除，仅中间空格保留
  *
  * @example
  * @code

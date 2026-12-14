@@ -79,13 +79,13 @@ public:
 #define AIO_CHERR_TYPE_RECV 1
 /** @brief 处理错误类型 */
 #define AIO_CHERR_TYPE_DEAL 2
-/** @brief 发送错误类型 */
+/** @brief 发送错误类型（已定义，当前无产生路径：发送错误经 send_msg 返回值） */
 #define AIO_CHERR_TYPE_SEND 3
 /** @brief EPOLL错误类型 */
 #define AIO_CHERR_TYPE_EPOLL 4
-/** @brief 监听错误类型 */
+/** @brief 监听错误类型（已定义，当前无产生路径） */
 #define AIO_CHERR_TYPE_LISTEN 5
-/** @brief 连接错误类型*/
+/** @brief 连接错误类型（已定义，当前无产生路径：异步连接失败走 deal_ch_closed）*/
 #define AIO_CHERR_TYPE_CONNECT 6
 /* 接受错误类型（未使用）
 #define AIO_CHERR_TYPE_ACCEPT    7
@@ -102,7 +102,8 @@ public:
    * @brief 处理通道错误
    *
    * @param[in] pch 通道指针
-   * @param[in] err_type 错误类型：如处理出错，接收错误，发送错误，链接错误等
+   * @param[in] err_type 错误类型——当前实际只会出现 RECV(1)/DEAL(2)/EPOLL(4)；
+   *                     SEND(3)/LISTEN(5)/CONNECT(6) 已定义但无产生路径
    * @param[in] err_code 错误码
    * @note 用户可在此主动关闭对象
    */
@@ -141,7 +142,8 @@ public:
    *
    * @param[in] pch 通道指针
    * @param[in] localaddr 本地地址引用
-   * @note 对象建立链接成功后会调用，包括被动accept链接和主动connect链接
+   * @note 仅主动 connect 建链成功后调用（同步与异步路径均会）；
+   *       被动 accept 不触发本回调——accept_ch 返回 0 即已 WORK，可直接收发
    */
   virtual void deal_ch_connect(CH *pch, csock_addr &localaddr) {};
 

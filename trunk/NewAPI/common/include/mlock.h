@@ -30,17 +30,17 @@ namespace lb_common
 /**
  * @brief 自旋锁最大自旋次数
  *
- * 达到此值后调用 sched_yield 让出 CPU。
- * 30000 次 CPU_PAUSE 在现代 CPU 上约消耗数百微秒，扩到 100000 让无锁竞争路径
- * 减少 syscall 调用（sched_yield 是 syscall，开销远大于 CPU_PAUSE hint）。
+ * 达到此值后调用 sched_yield 让出 CPU（sched_yield 是 syscall，开销远大于
+ * 自旋空转，但持续自旋不让出会与持锁线程同核互相饿死，取 10000 折中：
+ * 短临界区常态下抢到锁不产生 syscall，长竞争下及时让出）。
  */
-#define SPIN_LOCK_BUSY_COUNT 100000
+#define SPIN_LOCK_BUSY_COUNT 10000
 
   /**
    * @brief 原子操作自旋锁,布局为单 int32，可安全 memcpy 放入共享内存（跨进程使用前需 init() 初始化）
    *
    * 使用CAS实现的轻量级自旋锁，适用于临界区较小、持有时间较短的场景。
-   * 自旋一定次数后调用CPU_PAUSE指令，避免CPU总线占用。
+   * 自旋竞争失败一定次数后 sched_yield 让出 CPU（实现未用 CPU_PAUSE）。
    *
    * @note 适用于单进程多线程环境
    * @note 不支持递归锁
@@ -122,7 +122,8 @@ namespace lb_common
    * @note 写锁获取会阻塞后续的读锁获取
    *
    *  holder 线程卡死（如 SIGSTOP）或长时间睡眠时，其他等待者将永久阻塞。
-   *  对崩溃容错有要求的场景应使用 cmutex（系统互斥锁，线程死亡后进程退出）。
+   *  注意：cmutex 同样无崩溃容错（默认属性，持锁线程死亡即永久锁死）；
+   *  需崩溃容错应使用 cmutex_proc（PTHREAD_MUTEX_ROBUST，须放共享内存）。
    *
    * @example
    * @code
@@ -303,7 +304,8 @@ namespace lb_common
     /**
      * @brief 初始化锁
      *
-     * 未初始化时 pthread_spin_destroy 返回 EINVAL，忽略即可。
+     * 直接 pthread_spin_init（PROCESS_PRIVATE）；重复 init 活锁属 UB，
+     * 调用方保证未初始化/未持锁。
      */
     FORCE_INLINE void init()
     {
@@ -346,7 +348,7 @@ namespace lb_common
    * 基于pthread_mutex实现的互斥锁。
    *
    * @note 适用于单进程多线程环境
-   * @note 支持递归锁（需要配置）
+   * @note 不支持递归：init 固定默认属性（normal），同线程重复 lock 即死锁
    * @note 临界区可以较长
    *
    * @example
@@ -388,11 +390,9 @@ namespace lb_common
     /**
      * @brief 初始化锁
      *
-     * 安全约束：调用方必须保证**当前没有其他线程持有此锁**。
-     * 若 pthread_mutex_destroy 返回 EBUSY（其他线程持锁），直接覆盖 mlock
-     * 会破坏活 mutex 的内部状态,持锁线程后续 unlock 将写入已重新初始化的 mutex,
-     * 触发未定义行为。这种情况应立即终止以暴露 bug。
-     * 未初始化时 destroy 返回 EINVAL,按无害路径忽略。
+     * 直接 pthread_mutex_init(NULL 属性)。安全约束：调用方必须保证**当前没有
+     * 其他线程持有此锁**——对活 mutex 重复 init 是 UB（glibc 会静默覆盖内部
+     * 状态，持锁线程后续 unlock 行为未定义）。
      */
     FORCE_INLINE void init()
     {
@@ -475,7 +475,8 @@ namespace lb_common
    * 基于pthread_rwlock实现的读写锁。
    *
    * @note 适用于单进程多线程环境
-   * @note 写锁优先：等待中的写锁会阻塞新的读锁
+   * @note 读者优先（glibc 默认 PTHREAD_RWLOCK_PREFER_READER_NP）：等待中的写锁
+   *       不阻塞新读者，读极多时写者可能饥饿；需要写优先用 atomic_rwlock
    *
    * @example
    * @code
@@ -522,9 +523,9 @@ namespace lb_common
     /**
      * @brief 获取读锁
      *
-     * pthread_rwlock_rdlock 的持久错误: EINVAL（mlock 未初始化或已 destroy）。
-     * EAGAIN 仅在使用 PTHREAD_RWLOCK_PREFER_READER_NP 时才可能,本类用默认属性不会触发。
-     * 该错误不可恢复——重试永远不会成功。
+     * pthread_rwlock_rdlock 的持久错误: EINVAL（mlock 未初始化或已 destroy）、
+     * EAGAIN（递归读者过多——glibc 默认即 PTHREAD_RWLOCK_PREFER_READER_NP，可能触发）。
+     * 两者均不可恢复——重试永远不会成功。
      * 原 M6 修复曾改为自旋重试,现修正为：失败即直接终止进程。
      */
     FORCE_INLINE void read_lock()
@@ -542,6 +543,13 @@ namespace lb_common
      * @brief 释放读锁
      */
     FORCE_INLINE void read_unlock() { pthread_rwlock_unlock(&mlock); }
+
+    /** @brief 独占加锁（=write_lock 别名）：clock_guard 兼容口径——守卫模板
+     *         按 lock()/unlock() 调用，持此别名守卫即持写锁；读侧仍用 read_lock */
+    FORCE_INLINE void lock() { write_lock(); }
+
+    /** @brief 独占解锁（=write_unlock 别名，clock_guard 兼容口径） */
+    FORCE_INLINE void unlock() { write_unlock(); }
 
     /**
      * @brief 初始化锁
@@ -700,7 +708,7 @@ namespace lb_common
 
     /**
      * @brief 初始化锁
-     * @param[in] betweenthread 是否线程间共享（0=进程内，1=线程间）
+     * @param[in] betweenthread 0=跨进程共享（PROCESS_SHARED+ROBUST，锁必须放共享内存）；1=仅本进程线程间（默认属性）
      * @return 0=成功, 负数=错误码
      */
     int32 init(int32 betweenthread = 0);

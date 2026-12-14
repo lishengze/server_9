@@ -33,7 +33,7 @@ namespace lb_common
   /**
    * @brief 资源状态引用管理类
    *
-   * 提供线程安全的资源状态管理，支持初始化、工作、关闭和已关闭四种状态。
+   * 提供线程安全的资源状态管理，支持初始化中/已初始化/工作/关闭中/已关闭五种状态。
    * 使用64位整数存储状态信息和引用计数，通过原子操作保证多线程安全。
    *
    * 状态定义：
@@ -75,7 +75,8 @@ namespace lb_common
      * 与并发 atomic_load64/atomic_cas64 竞争产生 data race (C++ UB)。
      * 改为 atomic_store64(seq_cst),并保留 CSTATEREF_CLOSED 语义。
      * 注: 调用方仍需保证析构前无其他线程持有引用,否则强制 reset 会丢失
-     * 其他线程设置的标志位（HAVE/CLOSE/RECV 等）。
+     * 其他线程设置的标志位（HAVE/CLOSE/RECV 等属于 src_async_ctl/spin_state_lock
+     * 类的标志位，本类仅状态+引用计数）。
      */
     ~src_stat_ref() { atomic_store64(&statref, CSTATEREF_CLOSED); }
 
@@ -115,7 +116,7 @@ namespace lb_common
     /**
      * @brief 结束工作,设置为初始化成功状态
      *
-     * 只能在初始化成功状态或工作状态调用。
+     * 仅在 WORK 状态调用成功；INITED（未 set_work 过）调用返回 false。
      *
      * @return bool 成功返回true，失败返回false
      */
@@ -134,7 +135,9 @@ namespace lb_common
     /**
      * @brief 减少引用计数
      *
-     * 减少引用计数，当引用计数为0时自动转换为已关闭状态。
+     * 减少引用计数。仅当已先调 to_close（CLOSING 位已置）且计数减到 0 时
+     * 才自动转 CLOSED 并返回 true；未 to_close 时减到 0 不关闭（漏调
+     * to_close 会导致对象永不释放）。
      *
      * @return bool 返回true表示资源已关闭，false表示仍需继续使用
      */
@@ -370,7 +373,7 @@ namespace lb_common
      *
      * 设置关闭标志，阻止新的异步投递。
      *
-     * @param[out] o_closed 输出参数，返回是否引用计数为0
+     * @param[out] o_closed 输出参数，仅当本次转移时无引用计数且无在途事件（t==0）才置 1
      * @return bool 成功返回true，失败返回false
      */
     bool to_close(int32 &o_closed)
@@ -417,7 +420,7 @@ namespace lb_common
      * end_async() 看到 HAVE==0 会提前 return false,导致 in-flight event 不清理,
      * 引用计数不一致 → 资源泄露或提早释放。
      *
-     * 析构函数不应触碰 statref —— 状态转换由显式调用 to_async_close()
+     * 析构函数不应触碰 statref —— 状态转换由显式调用 to_close()
      * 或 end_async() 完成。析构只负责释放对象自身持有的资源。
      * 调用方必须保证销毁前无 in-flight async 事件。
      */
@@ -456,7 +459,7 @@ namespace lb_common
    * lock.init();
    *
    * // 初始化
-   * if (lock.begin_init()) {
+   * if (lock.to_init()) {
    *     // 执行初始化...
    *     lock.end_init(true);  // 成功进入工作状态
    *     // 或 lock.end_init(false); // 失败回到空闲状态
@@ -475,7 +478,7 @@ namespace lb_common
    * }
    *
    * // 关闭
-   * if (lock.begin_close()) {
+   * if (lock.to_close()) {
    *     // 关闭完成
    *     lock.end_close();
    * }
@@ -666,7 +669,7 @@ namespace lb_common
      *
      * 接收策略：
      * 1. 必须在工作状态且非关闭中
-     * 2. 若有附加发送状态，自旋等待发送状态清空
+     * 2. 自旋等待附加 SEND 与 RECV 状态均清空（发送/接收互斥）
      * 3. 再次检查工作状态
      * 4. 占住附加接收状态
      *

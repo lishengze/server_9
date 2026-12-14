@@ -55,7 +55,7 @@ namespace lb_api
   // ---- init: 配置参数, 不连接 ----
   template <class TCounter>
   int32 aio_socket_link<TCounter>::init(lb_common::lb_log *tlog, TCounter *tfst, int16 link_type, int32 once_recv_len,
-                                        int32 check_interval, int32 max_same_addr_fails)
+                                        int32 check_interval)
   {
     ch_.set_heart_interval(check_interval);
     counter_ = tfst;
@@ -65,7 +65,7 @@ namespace lb_api
     ch_.set_heart_interval(check_interval);
     active_idx_ = 0;
     lb_common::atomic_store16(&addr_valid_num, 0);
-    reconn_.init(static_cast<int16>(max_same_addr_fails));
+    reconn_.init(0);
     std::memset(addrs_, 0, sizeof(addrs_));
     log_ = tlog;
     msg_cb_.owner_ = this;
@@ -103,6 +103,10 @@ namespace lb_api
     {
       addrs_[valid_num] = remote;
       lb_common::atomic_store16(&addr_valid_num, valid_num + 1);
+      if (valid_num == 1)
+      {
+        reconn_.set_max_reconnect(5);
+      }
     }
     else
     {
@@ -130,7 +134,7 @@ namespace lb_api
     buf_attr.heartinterval = check_interval_;
     buf_attr.puserdata = reinterpret_cast<void *>(this); // 业务数据为 link 自身
     // channel_attr: 系统 socket 选项
-    ch_attr.family = CHANNEL_FAMILY_IPV4;
+    ch_attr.family = CHANNEL_FAMILY_IPV4; // IPv4
     ch_attr.recvsockbuflen = 1 * 1024 * 1024;
     ch_attr.sendsockbuflen = 1 * 1024 * 1024;
     ch_attr.tcpdelayack = 1;  // 禁用 Nagle (低延迟)
@@ -211,7 +215,7 @@ namespace lb_api
         }
       }
       ret = counter_->deal_link_connect(link_type_, have_switch);
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         ch_.close_ch(ret);
         error_log(tlh) << "counter deal link connect error,link_type=" << link_type_ << ",active_link=" << active_idx_
@@ -255,6 +259,7 @@ namespace lb_api
     warning_log(tlh) << "socket link is closing,link_type=" << link_type_ << ",active_link=" << active_idx_
                      << ",remote_ip=" << addrs_[active_idx_].ip << ",remote_port=" << addrs_[active_idx_].port << end_log;
 
+    counter_->deal_link_close(link_type_);
     // 重置重连计数器
     reconn_.set_disconnected();
   }
@@ -265,8 +270,6 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     info_log(tlh) << "socket link recv stop,link_type=" << link_type_ << ",active_link=" << active_idx_
                   << ",remote_ip=" << addrs_[active_idx_].ip << ",remote_port=" << addrs_[active_idx_].port << end_log;
-
-    counter_->deal_link_close(link_type_);
   }
 
   template <class TCounter>

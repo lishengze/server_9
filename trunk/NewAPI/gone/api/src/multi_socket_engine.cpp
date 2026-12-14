@@ -15,7 +15,7 @@
 #include "link_timer_op.h"
 #include "matomic.h"
 #include "mlog.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 
 // 显式实例化需要完整类型
 #include "fpga_counter_direct.h"
@@ -42,9 +42,7 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log);
 
     int32 heart_interval = cfg.get_heartbeat_interval();
-    int32 max_fails = cfg.get_max_reconnect_count();
-    int32 check_interval = heart_interval / 2;
-    check_interval = check_interval == 0 ? 1 : check_interval;
+    int32 check_interval = heart_interval;
     int32 tcpuid = cfg.get_mgmt_engine_cpu();
     int32 twaitms = cfg.get_multi_io_wait_ms();
 
@@ -67,8 +65,8 @@ namespace lb_api
     }
 
     int32 once_recv_len = 2048;
-    ret = g98_link_.init(log, counter98_, LINK_TYPE_98, once_recv_len, heart_interval, max_fails);
-    if (ret < 0)
+    ret = g98_link_.init(log, counter98_, LINK_TYPE_98, once_recv_len, heart_interval);
+    if (ret != LBAPI_OK)
     {
       return ret;
     }
@@ -90,7 +88,7 @@ namespace lb_api
     }
 
     ret = g98_link_timer_.init_timer(&g98_link_, this, check_interval);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       error_log(tlh) << "init multi socket engine 98 timer error,interval=" << check_interval << ",ret=" << ret
                      << end_log;
@@ -103,8 +101,8 @@ namespace lb_api
     if (t_fast_counter == counter_type::fpga)
     {
       once_recv_len = 2048;
-      ret = fast_gw_link_.init(log, counter_, LINK_TYPE_SPEED_GW, once_recv_len, heart_interval, max_fails);
-      if (ret < 0)
+      ret = fast_gw_link_.init(log, counter_, LINK_TYPE_SPEED_GW, once_recv_len, heart_interval);
+      if (ret != LBAPI_OK)
       {
         return ret;
       }
@@ -124,7 +122,7 @@ namespace lb_api
         fast_gw_link_.set_remote(taddr);
       }
       ret = fast_gw_link_timer_.init_timer(&fast_gw_link_, this, check_interval);
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         error_log(tlh) << "init multi socket engine fast gateway timer error,interval=" << check_interval
                        << ",ret=" << ret << end_log;
@@ -193,7 +191,7 @@ namespace lb_api
     }
 
     ret = g98_link_timer_.add_timer_poll(&epoll_th_);
-    if (ret < 0)
+    if (ret != LBAPI_OK)
     {
       error_log(tlh) << "add 98 timer to thread epoll error,ret=" << ret << end_log;
       return LBAPI_ERR_ADD_TIMER;
@@ -203,7 +201,7 @@ namespace lb_api
     if (t_fast_counter == static_cast<int32_t>(counter_type::fpga))
     {
       ret = fast_gw_link_timer_.add_timer_poll(&epoll_th_);
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         error_log(tlh) << "add fast gateway timer to thread epoll error,ret=" << ret << end_log;
         return LBAPI_ERR_ADD_TIMER;
@@ -406,7 +404,7 @@ namespace lb_api
     {
       // multi 引擎中链接必须注册到 epoll_th_ (NULL 收线程不进 epoll, 也无人轮询 deal_recv, 链接收不到任何应答)
       ret = fast_gw_link_.connect(recv_poll_num_, 0, &epoll_th_);
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         error_log(tlh) << "fast gateway link connect to login error,branch_id=" << pmlog.branch_id
                        << ",fund_account=" << pmlog.fund_account_id << ",session=" << pmlog.session
@@ -416,8 +414,8 @@ namespace lb_api
       }
     }
 
-    int32 tlen = counter_->deal_cust_login(pmlog, log_buf, sizeof(log_buf));
-    if (tlen <= 0)
+    int32 tlen = 0;
+    if (counter_->deal_cust_login(tlen, pmlog, log_buf, sizeof(log_buf)) != 0)
     {
       return;
     }
@@ -443,20 +441,12 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log_);
     char log_buf[8192];
 
-    int32 tlen = counter98_->deal_cust_login(pmlog, log_buf, sizeof(log_buf));
-    if (tlen < 0)
+    int32 tlen = 0;
+    if (counter98_->deal_cust_login(tlen, pmlog, log_buf, sizeof(log_buf)) != 0)
     {
-      error_log(tlh) << "deal 98 cust login event error,ret=" << tlen << end_log;
-      counter98_->ans_cust_login(pmlog, tlen, "deal 98 cust login event error");
       return;
     }
-    else if (tlen == 0)
-    {
-      info_log(tlh) << "98 counter cust have login,branch_id=" << pmlog.branch_id
-                    << ",fund_account=" << pmlog.fund_account_id << ",session=" << pmlog.session
-                    << ",client_req_no=" << pmlog.cust_req_no << end_log;
-      return;
-    }
+
     int32 ret = g98_link_.send_msg(log_buf, tlen);
     if (ret > 0)
     {
@@ -482,7 +472,7 @@ namespace lb_api
     {
       // multi 引擎中链接必须注册到 epoll_th_ (NULL 收线程不进 epoll, 也无人轮询 deal_recv, 链接收不到任何应答)
       ret = g98_link_.connect(recv_poll_num_, 0, &epoll_th_);
-      if (ret < 0)
+      if (ret != LBAPI_OK)
       {
         error_log(tlh) << "counter 98 gateway link connect to login error" << ",ret=" << ret << end_log;
         counter98_->error_agwuser_login(LBAPI_ERR_LINK_CONNECT);

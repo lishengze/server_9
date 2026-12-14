@@ -1,0 +1,953 @@
+{
+  "name": "queries_12",
+  "deadline_ms": 25000,
+  "environment": {
+    "schema_version": 1,
+    "pair": "98+gewei",
+    "limits": {
+      "deadline_ms": 20000
+    },
+    "endpoints": [
+      {
+        "group": "g1",
+        "id": "c98",
+        "role": "c98",
+        "port": 0
+      },
+      {
+        "group": "g1",
+        "id": "gewei",
+        "role": "gewei",
+        "port": 0
+      }
+    ],
+    "clients": [
+      {
+        "group": "g1",
+        "id": "c1",
+        "fields": {
+          "fund_account_id": "F001",
+          "cust_id": "C001",
+          "branch_id": "B001",
+          "account_id": "A001",
+          "password": "test",
+          "board_no": 1,
+          "user_id": 1,
+          "session_id": 101
+        }
+      }
+    ],
+    "templates": {
+      "agw_ok": {
+        "protocol": "98",
+        "message": 3,
+        "fields": {
+          "heart_bt_int": 5
+        }
+      },
+      "account_ok": {
+        "protocol": "98",
+        "message": 800006,
+        "fields": {
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "fund_account_array": [
+            {
+              "fund_account_id": {
+                "from": "client.fund_account_id"
+              },
+              "branch_id": {
+                "from": "client.branch_id"
+              },
+              "account_array": [
+                {
+                  "account_id": {
+                    "from": "client.account_id"
+                  },
+                  "market_id": 101
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "98_heartbeat": {
+        "protocol": "98",
+        "message": 0,
+        "fields": {}
+      },
+      "fast_ok": {
+        "protocol": "gewei",
+        "message": 2001,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "account_id": {
+            "from": "client.account_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "agw_seq_id": 0,
+          "error_code": 0
+        }
+      },
+      "fast_heartbeat": {
+        "protocol": "gewei",
+        "message": 3,
+        "fields": {}
+      },
+      "query_300002": {
+        "protocol": "98",
+        "message": 310002,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          }
+        }
+      },
+      "query_300003": {
+        "protocol": "98",
+        "message": 310003,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          }
+        }
+      },
+      "query_300004": {
+        "protocol": "98",
+        "message": 310004,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          },
+          "available_t0": 123450000,
+          "leaves_value": 90000000
+        }
+      },
+      "query_7300714": {
+        "protocol": "98",
+        "message": 7400714,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          }
+        }
+      },
+      "query_300001": {
+        "protocol": "98",
+        "message": 310001,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          }
+        }
+      },
+      "query_7301735": {
+        "protocol": "98",
+        "message": 7401735,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          }
+        }
+      },
+      "query_7390701": {
+        "protocol": "98",
+        "message": 7490701,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          }
+        }
+      },
+      "query_7390724": {
+        "protocol": "98",
+        "message": 7490724,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          }
+        }
+      },
+      "query_7390700": {
+        "protocol": "98",
+        "message": 7490700,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          }
+        }
+      },
+      "query_7390710": {
+        "protocol": "98",
+        "message": 7490710,
+        "fields": {
+          "fund_account_id": {
+            "from": "client.fund_account_id"
+          },
+          "cust_id": {
+            "from": "client.cust_id"
+          },
+          "branch_id": {
+            "from": "client.branch_id"
+          },
+          "client_seq_id": {
+            "from": "request.client_seq_id"
+          }
+        }
+      }
+    },
+    "rules": [
+      {
+        "id": "agw",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 3
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "agw_ok"
+          }
+        ],
+        "scope": "group",
+        "min_hits": 1
+      },
+      {
+        "id": "sync",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 5
+        },
+        "steps": [
+          {
+            "action": "replay"
+          }
+        ],
+        "scope": "group",
+        "min_hits": 1
+      },
+      {
+        "id": "account",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 800005
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "account_ok"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "98_heartbeat",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 0
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "98_heartbeat"
+          }
+        ],
+        "scope": "group"
+      },
+      {
+        "id": "fast_login",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "gewei",
+          "meta.message": 1001
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "fast_ok"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "fast_heartbeat",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "gewei",
+          "meta.message": 3
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "fast_heartbeat"
+          }
+        ],
+        "scope": "group"
+      },
+      {
+        "id": "query_300002",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 300002
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_300002"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "query_300003",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 300003
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_300003"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "query_300004",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 300004
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_300004"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "query_7300714",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 7300714
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_7300714"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "query_300001",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 300001
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_300001"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "query_7301735",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 7301735
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_7301735"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "query_7390701",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 7390701
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_7390701"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "query_7390724",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 7390724
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_7390724"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "query_7390700",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 7390700
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_7390700"
+          }
+        ],
+        "min_hits": 1
+      },
+      {
+        "id": "query_7390710",
+        "match": {
+          "meta.kind": "message",
+          "meta.protocol": "98",
+          "meta.message": 7390710
+        },
+        "steps": [
+          {
+            "action": "send",
+            "template": "query_7390710"
+          }
+        ],
+        "min_hits": 1
+      }
+    ]
+  },
+  "api": {
+    "g1": {
+      "need_multi_cust": 0
+    }
+  },
+  "steps": [
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "start",
+        "id": "start"
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "operation": "start",
+        "result": 0
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "login",
+        "id": "c1",
+        "args": {
+          "fund_account_id": "F001",
+          "cust_id": "C001",
+          "branch_id": "B001",
+          "account_id": "A001",
+          "password": "test",
+          "client_req_no": 101
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "c1",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "login",
+        "fields.fund_account_id": "F001",
+        "fields.err_code": 0
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "order_query",
+        "id": "501",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 501
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "501",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "order_query",
+        "ctl.client_req_no": 501,
+        "ctl.count": 0,
+        "ctl.is_last": 1
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "order_batch_query",
+        "id": "502",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 502
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "502",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "order_query",
+        "ctl.client_req_no": 502,
+        "ctl.count": 0,
+        "ctl.is_last": 1
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "trade_query",
+        "id": "503",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 503
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "503",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "trade_query",
+        "ctl.client_req_no": 503,
+        "ctl.count": 0,
+        "ctl.is_last": 1
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "trade_batch_query",
+        "id": "504",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 504
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "504",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "trade_query",
+        "ctl.client_req_no": 504,
+        "ctl.count": 0,
+        "ctl.is_last": 1
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "fund_query",
+        "id": "505",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 505
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "505",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "fund_query",
+        "fields.client_req_no": 505,
+        "fields.avail_amount": 123450000
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "position_query",
+        "id": "506",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 506
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "506",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "position_query",
+        "ctl.client_req_no": 506,
+        "ctl.count": 0,
+        "ctl.is_last": 1
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "max_order_qty_query",
+        "id": "507",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 507
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "507",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "max_order_qty_query",
+        "fields.client_req_no": 507
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "total_fund_asset_query",
+        "id": "508",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 508
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "508",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "total_fund_asset_query",
+        "ctl.client_req_no": 508,
+        "ctl.count": 0,
+        "ctl.is_last": 1
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "fund_maxdraw_query",
+        "id": "509",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 509
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "509",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "fund_maxdraw_query",
+        "ctl.client_req_no": 509,
+        "ctl.count": 0,
+        "ctl.is_last": 1
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "cust_margin_avl_query",
+        "id": "510",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 510
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "510",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "cust_margin_avl_query",
+        "fields.client_req_no": 510
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "asset_debts_query",
+        "id": "511",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 511
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "511",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "asset_debts_query",
+        "fields.client_req_no": 511
+      }
+    },
+    {
+      "action": "call",
+      "command": {
+        "group": "g1",
+        "operation": "credit_max_order_qty_query",
+        "id": "512",
+        "args": {
+          "fund_account_id": "F001",
+          "branch_id": "B001",
+          "client_req_no": 512
+        }
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "call_end",
+        "id": "512",
+        "result": 0
+      }
+    },
+    {
+      "action": "wait",
+      "match": {
+        "type": "credit_max_order_qty_query",
+        "fields.client_req_no": 512
+      }
+    },
+    {
+      "action": "wait_server",
+      "match": {
+        "pending_required": 0
+      }
+    },
+    {
+      "action": "finish"
+    }
+  ]
+}

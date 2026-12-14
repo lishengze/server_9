@@ -28,7 +28,7 @@
 #include "matomic.h"
 #include "mlog.h"
 #include "mutils.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 
 #include <cstring>
 
@@ -55,13 +55,14 @@ namespace lb_api
     lb_common::lb_log_hand tlh(log);
 
     int32 ret = init_base(cfg, cb, log);
-    if (ret < 0)
+    if (ret != 0)
     {
       return ret;
     }
 
     // 预分配 hash map 容量 (cfg 未提供最大客户数, 使用默认值)
-    // 多板卡网关场景: 板卡不连续、每板 user_id 从 1 开始, 用 hash_map_mth 而非 vector
+    // 多板卡网关场景: 板卡不连续、每板 user_id 从 1 开始, 用 hashmap_alloc 而非 vector
+    // init(初始容量=沿旧 init 参数 256)：装载过半自动翻倍, kv 块按需 new, 无容量上限
     ret = client_map_.init(256);
     if (ret < 0)
     {
@@ -84,12 +85,12 @@ namespace lb_api
                                               const char *fund_account_id, int32 fund_len)
   {
     // 网关模式: (fund_account_id, branch_id) -> (board_no, user_id) -> fpga_cust_info*
-    // 用户线程(发送)与引擎线程(登录 insert_new)并发访问, 必须加读锁 (needlock=1);
-    // needlock=0 仅适用于"先构造完之后只读"的 map (hash_map_mth 契约, 扩容会 delete[] 旧篮数组)
+    // 用户线程(发送)与引擎线程(登录 insert_mth)并发访问, 必须走 find_mth (数据读锁);
+    // 无锁版 find 仅限引擎线程自用路径 (与本表唯一的写者同线程, 无并发)
     // branch 源可能为 10 字节(98/api 侧), 短于定长构造读取的 12 字节, 经带长度构造补零
     fpga_fundacc_key key(fund_account_id, fund_len, branch_id, branch_len);
     fpga_cust_info *cust = nullptr;
-    if (client_map_.find(cust, key, 1) == 0)
+    if (client_map_.find_mth(cust, key) == 0)
     {
       o_info = cust;
       return 0;
@@ -106,8 +107,11 @@ namespace lb_api
     if (unlikely(tdict != 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_order_req: argv wrong,branch_id=" << req.branch_id.data()
-                     << ",fund_account=" << req.fund_account_id.data() << ",client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_order_req argv wrong,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",type=" << static_cast<int>(req.order_type)
+                     << ",px=" << req.order_price << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << tdict << ",where=fpga_counter_gateway::deal_order_req:dict" << end_log;
       return tdict;
     }
 
@@ -118,8 +122,11 @@ namespace lb_api
                  cust == nullptr))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_order_req: cust not found, fund_account=" << req.fund_account_id.data()
-                     << ", branch_id=" << req.branch_id.data() << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_order_req cust not found,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",type=" << static_cast<int>(req.order_type)
+                     << ",px=" << req.order_price << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_NO_CUST << ",where=fpga_counter_gateway::deal_order_req:cust-not-found" << end_log;
       return LBAPI_ERR_NO_CUST;
     }
 
@@ -129,30 +136,45 @@ namespace lb_api
     int32_t ret = get_sec_index(req.security_id.data(), sec_index);
     if (unlikely(ret != 0))
     {
+      lb_common::lb_log_hand tlh(log_);
+      error_log(tlh) << "fpga_gateway deal_order_req sec index error,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",px=" << req.order_price
+                     << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << ret << ",where=fpga_counter_gateway::deal_order_req:sec-index" << end_log;
       return ret;
     }
 
     if (unlikely(lb_common::atomic_load32(&cust->fpga_state) != G1_FPGA_USER_STATE_NORMAL))
     {
       lb_common::lb_log_hand tlh(log_);
-      debug_log(tlh) << "fpga_gateway deal_order_req: cust fault, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_order_req cust fault,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",type=" << static_cast<int>(req.order_type)
+                     << ",px=" << req.order_price << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_COUNTER_OFFLINE << ",where=fpga_counter_gateway::deal_order_req:cust-fault" << end_log;
       return LBAPI_ERR_COUNTER_OFFLINE;
     }
 
     if (unlikely(!cust->log_state.is_logined()))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_order_req: not login, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_order_req not login,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",type=" << static_cast<int>(req.order_type)
+                     << ",px=" << req.order_price << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_NOT_LOG_CUST << ",where=fpga_counter_gateway::deal_order_req:not-login" << end_log;
       return LBAPI_ERR_NOT_LOG_CUST;
     }
 
     if (unlikely(lb_common::atomic_load32(&trade_link_connect) == 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_order_req: not connected, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_order_req not connected,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",type=" << static_cast<int>(req.order_type)
+                     << ",px=" << req.order_price << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_LINK_DISCONNECTED << ",where=fpga_counter_gateway::deal_order_req:not-connected" << end_log;
       return LBAPI_ERR_LINK_DISCONNECTED;
     }
 
@@ -163,8 +185,11 @@ namespace lb_api
     if (unlikely(pos <= 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_order_req: queue full, pos=" << pos << ", client_seq_id=" << req.client_seq_id
-                     << end_log;
+      error_log(tlh) << "fpga_gateway deal_order_req queue full,op=deal_order,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",sec=" << req.security_id.data() << "/" << req.market_type
+                     << ",side=" << static_cast<int>(req.side) << ",type=" << static_cast<int>(req.order_type)
+                     << ",px=" << req.order_price << ",qty=" << req.order_qty << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_SEND_QUEUE_FULL << ",where=fpga_counter_gateway::deal_order_req:queue-full" << end_log;
       return LBAPI_ERR_SEND_QUEUE_FULL;
     }
 
@@ -191,9 +216,10 @@ namespace lb_api
     if (unlikely(tdict != LBAPI_OK))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_cancel_req: order_sys_no required (fpga not support private-no cancel), "
-                        "client_req_no="
-                     << req.client_req_no << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_cancel_req order_sys_no required,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << tdict << ",where=fpga_counter_gateway::deal_cancel_req:dict" << end_log;
       return tdict;
     }
 
@@ -203,32 +229,40 @@ namespace lb_api
                  cust == nullptr))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_cancel_req: cust not found, fund_account=" << req.fund_account_id.data()
-                     << ", branch_id=" << req.branch_id.data() << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_cancel_req cust not found,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_NO_CUST << ",where=fpga_counter_gateway::deal_cancel_req:cust-not-found" << end_log;
       return LBAPI_ERR_NO_CUST;
     }
 
     if (unlikely(lb_common::atomic_load32(&cust->fpga_state) != G1_FPGA_USER_STATE_NORMAL))
     {
       lb_common::lb_log_hand tlh(log_);
-      debug_log(tlh) << "fpga_gateway deal_cancel_req: cust fault, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_cancel_req cust fault,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_COUNTER_OFFLINE << ",where=fpga_counter_gateway::deal_cancel_req:cust-fault" << end_log;
       return LBAPI_ERR_COUNTER_OFFLINE;
     }
 
     if (unlikely(!cust->log_state.is_logined()))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_cancel_req: not login, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_cancel_req not login,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_NOT_LOG_CUST << ",where=fpga_counter_gateway::deal_cancel_req:not-login" << end_log;
       return LBAPI_ERR_NOT_LOG_CUST;
     }
 
     if (unlikely(lb_common::atomic_load32(&trade_link_connect) == 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_cancel_req: not connected, fund_account=" << req.fund_account_id.data()
-                     << ", client_seq_id=" << req.client_seq_id << end_log;
+      error_log(tlh) << "fpga_gateway deal_cancel_req not connected,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_LINK_DISCONNECTED << ",where=fpga_counter_gateway::deal_cancel_req:not-connected" << end_log;
       return LBAPI_ERR_LINK_DISCONNECTED;
     }
 
@@ -238,8 +272,10 @@ namespace lb_api
     if (unlikely(pos <= 0))
     {
       lb_common::lb_log_hand tlh(log_);
-      error_log(tlh) << "fpga_gateway deal_cancel_req: queue full, pos=" << pos << ", client_seq_id=" << req.client_seq_id
-                     << end_log;
+      error_log(tlh) << "fpga_gateway deal_cancel_req queue full,op=deal_cancel,acc=" << req.fund_account_id.data()
+                     << "/" << req.branch_id.data() << ",order_sys_no=" << req.order_sys_no
+                     << ",cli_seq=" << req.client_seq_id
+                     << ",err=" << LBAPI_ERR_SEND_QUEUE_FULL << ",where=fpga_counter_gateway::deal_cancel_req:queue-full" << end_log;
       return LBAPI_ERR_SEND_QUEUE_FULL;
     }
 
@@ -290,7 +326,7 @@ namespace lb_api
         // 键取自消息头 (头长已由帧循环校验), 不预读消息体, 避免短帧越界读
         fpga_fundacc_index idx(head->board_no, head->user_id);
         fpga_cust_info *cust = nullptr;
-        if (clients_.find(cust, idx, 0) == 0 && cust != nullptr)
+        if (clients_.find(cust, idx) == 0 && cust != nullptr)
         {
           deal_order_rtn(head, *cust, static_cast<int32>(counter_type::fpga));
         }
@@ -306,7 +342,7 @@ namespace lb_api
       {
         fpga_fundacc_index idx(head->board_no, head->user_id);
         fpga_cust_info *cust = nullptr;
-        if (clients_.find(cust, idx, 0) == 0 && cust != nullptr)
+        if (clients_.find(cust, idx) == 0 && cust != nullptr)
         {
           deal_trade_rtn(head, *cust, static_cast<int32>(counter_type::fpga));
         }
@@ -322,7 +358,7 @@ namespace lb_api
       {
         fpga_fundacc_index idx(head->board_no, head->user_id);
         fpga_cust_info *cust = nullptr;
-        if (clients_.find(cust, idx, 0) == 0 && cust != nullptr)
+        if (clients_.find(cust, idx) == 0 && cust != nullptr)
         {
           deal_cancel_rsp(head, *cust, static_cast<int32>(counter_type::fpga));
         }
@@ -345,7 +381,7 @@ namespace lb_api
       }
       case G1_MSG_SEC_INFO_ANS:
       {
-        if (deal_sec_info_ans(head) < 0)
+        if (deal_sec_info_ans(head) > 1)
         {
           gw_eng_op_->deal_close_link(LINK_TYPE_SPEED_GW, LBAPI_ERR_NO_SEC);
         }
@@ -398,7 +434,7 @@ namespace lb_api
         const g1_gw_rej_head *rej = reinterpret_cast<const g1_gw_rej_head *>(head + 1);
         fpga_fundacc_index idx(head->board_no, head->user_id);
         fpga_cust_info *cust = nullptr;
-        if (clients_.find(cust, idx, 0) == 0 && cust != nullptr)
+        if (clients_.find(cust, idx) == 0 && cust != nullptr)
         {
           deal_gw_rej(head, *cust, get_counter_type());
         }
@@ -438,7 +474,7 @@ namespace lb_api
       const order_req *body = reinterpret_cast<const order_req *>(head + 1);
       fpga_fundacc_index idx(body->board_no, body->user_id);
       fpga_cust_info *cust = nullptr;
-      if (clients_.find(cust, idx, 1) != 0 || cust == nullptr)
+      if (clients_.find_mth(cust, idx) != 0 || cust == nullptr)
       {
         lb_common::lb_log_hand tlh(log_);
         error_log(tlh) << "fpga_gateway deal_send_error: order cust not found, board_no=" << body->board_no
@@ -458,7 +494,7 @@ namespace lb_api
       const cancel_req *body = reinterpret_cast<const cancel_req *>(head + 1);
       fpga_fundacc_index idx(body->board_no, body->user_id);
       fpga_cust_info *cust = nullptr;
-      if (clients_.find(cust, idx, 1) != 0 || cust == nullptr)
+      if (clients_.find_mth(cust, idx) != 0 || cust == nullptr)
       {
         lb_common::lb_log_hand tlh(log_);
         error_log(tlh) << "fpga_gateway deal_send_error: cancel cust not found, board_no=" << body->board_no
@@ -478,8 +514,7 @@ namespace lb_api
   }
 
   // deal_cust_login: 处理账户登录事件, 构造 fpga 网关登录消息投递到 gw 队列 (状态机三场景)
-  // 成功返回消息长度 (含消息头), 失败返回负数, 0-幂等/合并/静默终止/下线降级(不发包)
-  int32 fpga_counter_gateway::deal_cust_login(const acc_login_event_info &req, char *o_buf, int32 buf_len)
+  int32 fpga_counter_gateway::deal_cust_login(int32 &o_msglen, const acc_login_event_info &req, char *o_buf, int32 buf_len)
   {
     lb_common::lb_log_hand tlh(log_);
     fpga_cust_info *cust = nullptr;
@@ -501,7 +536,7 @@ namespace lb_api
           build_login_rtn(req, 0, NULL, ans);
           cb_mgr_->on_login(ans);
         }
-        return 0;
+        return LBAPI_ERR_COUNTER_OFFLINE;
       }
 
       // 状态机统一判定
@@ -519,7 +554,7 @@ namespace lb_api
           build_login_rtn(req, 0, NULL, ans);
           cb_mgr_->on_login(ans);
         }
-        return 0; ///< 合并(在途等待首应答)/内部事件静默终止
+        return LBAPI_ERR_NOT_LOG_CUST; ///< 合并(在途等待首应答)/内部事件静默终止
       }
     }
     // 注: 新客户(对象未入库)直接组包发送 —— 对象在首个成功应答时入库 (deal_log_ans);
@@ -538,7 +573,8 @@ namespace lb_api
     g1_msg_head *head = reinterpret_cast<g1_msg_head *>(o_buf);
     // log_type=2 表示网关登录 (fpga_gateway 模式下网关代客户登录)
     build_login_msg(req, 2, head);
-    return msg_len;
+    o_msglen = msg_len;
+    return 0;
   }
 
   // ans_cust_login: 引擎同步阶段失败 (connect/组包/发送失败) —— 状态机 clear_pending 作废在途:
@@ -618,7 +654,7 @@ namespace lb_api
         // 考虑用户 clients_ 用于后台委托成交等推送时使用，client_map_ 在用户登录委托等使用，
         // 先建立clients_ 再建 client_map_
         fpga_fundacc_index new_idx(msg.board_no, msg.user_id);
-        ret = clients_.find(cust, new_idx, 0);
+        ret = clients_.find(cust, new_idx);
         if (ret < 0)
         {
           cust = new (std::nothrow) fpga_cust_info();
@@ -638,7 +674,7 @@ namespace lb_api
           // 裸写 pending (): 对象尚在入库中途、未进 client_map_, 对外不可见
           // 无并发读者; 置位先于 client_map_ 插入, 插入失败路径经 ans_login_err 消费清位
           cust->log_state.log_state |= LOGIN_PENDING_USER;
-          ret = clients_.insert_new(cust, new_idx);
+          ret = clients_.insert_mth(new_idx, cust);
           if (ret < 0)
           {
             error_log(tlh) << "user login answer ok,but insert client info to map, branch_id=" << msg.branch_id
@@ -664,7 +700,7 @@ namespace lb_api
         // 键构造统一用带长度构造 (补零定长), 与 get_client_info 查询侧保持一致
         fpga_fundacc_key fund_key(msg.fund_account_id, (int32_t)sizeof(msg.fund_account_id), msg.branch_id,
                                   (int32_t)sizeof(msg.branch_id));
-        ret = client_map_.insert_new(cust, fund_key);
+        ret = client_map_.insert_mth(fund_key, cust);
         if (ret < 0)
         {
           error_log(tlh) << "user login answer ok,but insert client info to map, branch_id=" << msg.branch_id
@@ -734,7 +770,7 @@ namespace lb_api
       // 键构造统一用带长度构造 (补零定长), 与 client_map_ 插入侧保持一致
       fpga_fundacc_key key(msg.fund_account_id, (int32_t)sizeof(msg.fund_account_id), msg.branch_id,
                            (int32_t)sizeof(msg.branch_id));
-      client_map_.find(cust, key, 0);
+      client_map_.find(cust, key);
     }
     else
     {
@@ -761,7 +797,7 @@ namespace lb_api
     {
       // 携带 fund_account_id 但账号索引未命中（如异客户/迟到消息）, 退化按 (board_no, user_id) 复合键索引
       fpga_fundacc_index idx(msg.board_no, msg.user_id);
-      if (clients_.find(cust, idx, 0) < 0 || cust == nullptr)
+      if (clients_.find(cust, idx) < 0 || cust == nullptr)
       {
         error_log(tlh) << "not find cust info,board_no=" << msg.board_no << ",user_id=" << msg.user_id
                        << ", state=" << msg.state << ", branch_id=" << msg.branch_id

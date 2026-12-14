@@ -6,7 +6,7 @@
  *
  * 提供连接心跳超时检测功能，支持：
  * - 心跳间隔配置
- * - 业务消息计数
+ * - 活性时钟（心跳与业务消息共同刷新 last_heart）
  * - 超时检测与链路异常判定
  */
 
@@ -17,14 +17,14 @@
 namespace lb_common
 {
 
-/** @brief 心跳超时次数阈值（连续超时次数超过此值判定链路异常） */
+/** @brief 心跳超时判定倍数（last_heart 距今 >= interval x 此值 判链路异常） */
 #define CH_HEART_TIMEOUT_NUM 3
 
   /**
    * @brief 心跳管理类
    *
-   * 用于管理连接心跳超时检测。维护上次心跳时间和业务消息计数，
-   * 通过 check_timeout() 判定链路是否异常。
+   * 用于管理连接心跳超时检测。维护上次活动时间（last_heart，由心跳与业务
+   * 消息共同刷新），通过 check_timeout() 判定链路是否异常。
    */
   class heart_manage
   {

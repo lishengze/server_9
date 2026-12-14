@@ -28,7 +28,7 @@ public:
    * @param[out] o_splits 输出的分割结果字符串指针数组
    * @param[in] line_buf 待分割的字符串缓冲区
    * @param[in] split_c 分隔符
-   * @return 处理的字符串长度
+   * @return 本次遍历消耗的字节数（恒计入结尾 '\0'——"abc" 返回 4；当 strlen 用恒差 1）
    *
    * @note 一次解析line_buf到\n'、'\r'、'\0'结束，会将'\n'、'\r'替换为'\0'
    * @note 使用场景: CSV解析、INI文件解析、命令行参数解析
@@ -58,35 +58,11 @@ public:
    */
   static void lower(char *str);
 
-  /**
-   * @brief UTF-8转换为指定编码实现
-   *
-   * 使用iconv进行字符编码转换
-   *
-   * @param[in] gb_name 目标编码名称
-   * @param[in] dst 目标缓冲区
-   * @param[in] src 源字符串
-   * @param[in] dst_size 目标缓冲区大小
-   * @param[in] src_size 源字符串大小
-   * @return 0=成功, 负数=错误码
-   *
-   * @note 调用者需确保iconv_t资源正确释放
-   */
+  /** @brief （已停用）UTF-8 转指定编码——原 iconv 实现整体注释保留于 cpp，勿按本块文档调用 */
   // static int32 utf8_to_gb(const char *gb_name,char *dst,char *src,
   //	int32 dst_size,int32 src_size);
 
-  /**
-   * @brief 指定编码转换为UTF-8实现
-   *
-   * 使用iconv进行字符编码转换
-   *
-   * @param[in] gb_name 源编码名称
-   * @param[in] dst 目标缓冲区
-   * @param[in] src 源字符串
-   * @param[in] dst_size 目标缓冲区大小
-   * @param[in] src_size 源字符串大小
-   * @return 0=成功, 负数=错误码
-   */
+  /** @brief （已停用）指定编码转 UTF-8——原 iconv 实现整体注释保留于 cpp，勿按本块文档调用 */
   // static int32 gb_to_utf8(const char *gb_name,char *dst,char *src,
   //	int32 dst_size,int32 src_size);
 };

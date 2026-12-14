@@ -50,7 +50,8 @@ void mask_thread_signal();
  * 安装各种信号的处理函数，包括忽略某些信号和设置停止处理
  *
  * @note 忽略的信号：SIGTTOU, SIGTTIN, SIGTSTP, SIGPIPE, SIGHUP
- * @note 停止处理的信号：SIGABRT, SIGBUS, SIGQUIT, SIGTERM, SIGSTOP, SIGKILL
+ * @note 停止处理的信号：SIGABRT, SIGBUS, SIGQUIT, SIGTERM
+ *       （SIGSTOP/SIGKILL 不可捕获注册，不经过 g_signal_stopctl）
  */
 void install_signal_hand();
 

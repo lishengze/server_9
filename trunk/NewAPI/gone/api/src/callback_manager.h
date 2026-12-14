@@ -4,7 +4,7 @@
 #include "api_config.h"
 #include "comm_sys.h"
 #include "mlog.h"
-#include "que_mth_buf.h"
+#include "que_seq_buf.h"
 #include "simple_thread.h"
 #include <cstdint>
 
@@ -31,7 +31,8 @@ namespace lb_api
     fund_maxdraw_query = 14,
     cust_margin_avl_query = 15,
     asset_debts_query = 16,
-    credit_max_order_qty_query = 17
+    credit_max_order_qty_query = 17,
+    fund_transfer_rsp = 18
   };
 
   /// 回调事件头(每个回调事件开头)
@@ -43,7 +44,7 @@ namespace lb_api
   };
 
   /// 回调管理类
-  /// 继承simple_thread, 使用que_mth_buf队列实现队列模式回调
+  /// 继承simple_thread, 使用que_seq_buf队列实现队列模式回调
   /// 队列模式下, 事件入队后trigger()唤醒线程, do_work()中读取分发
   /// user_callback_初始化后一定有效, 无需判空
   ///
@@ -102,6 +103,10 @@ namespace lb_api
     /// @param si   流信息(柜台类型+流序号)
     /// @param rsp  撤单响应信息
     void on_cancel_rsp(const StreamInfo &si, const CancelRsp &rsp);
+
+    /// 一户两地资金划转应答回调
+    /// @param rsp  一户两地资金划转应答
+    void on_fund_transfer_rsp(const BTFundTransferRsp &rsp);
 
     /// 委托查询应答回调
     /// @param ans_arr  委托回报数组(由 c98 柜台分配, callback_manager 不负责释放)
@@ -179,7 +184,7 @@ namespace lb_api
     callback_mode mode_;
     api_callback *user_callback_;
     lb_common::lb_log *log_;          ///< 日志对象(入队失败时打印错误日志)
-    lb_common::que_mth_buf cb_queue_; ///< 回调事件队列(队列模式)
+    lb_common::que_seq_buf cb_queue_; ///< 回调事件队列(队列模式)
   };
 
 } // namespace lb_api

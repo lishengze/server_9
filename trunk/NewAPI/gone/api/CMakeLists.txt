@@ -16,7 +16,7 @@ endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # C++ 标准
-set(CMAKE_CXX_STANDARD 11)  # 容器 gcc4.8.5 不支持 C++17（上游默认 17，本地回退验证）
+set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # 警告
@@ -39,7 +39,6 @@ else()
     set(API_CXX_STD "c++17")
 endif()
 set(CMAKE_CXX_FLAGS "--std=${API_CXX_STD} -march=native -mtune=native ${PREFER_VECTOR_FLAG} -mpopcnt -m64 -ffast-math -frename-registers -mno-tls-direct-seg-refs -Wall -Wno-nonnull -Wno-reorder -Wpointer-arith -D_LINUX -DLINUX")
-
 # Debug/Release
 set(CMAKE_CXX_FLAGS_DEBUG "-O0 -ggdb -fno-optimize-sibling-calls -fno-omit-frame-pointer ${CMAKE_CXX_FLAGS} -D_DEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -fomit-frame-pointer -funroll-loops -ffunction-sections -fdata-sections -fno-unwind-tables ${CMAKE_CXX_FLAGS} -DNDEBUG")
@@ -109,6 +108,11 @@ if(NOT WITH_TCPDIRECT STREQUAL "OFF")
 endif()
 
 # ================= 构建目标 1：libg1api.so（socket-only，恒产出） =================
+# lbcommon 预编译静态库路径（common 自 2026-11 重构起按构建类型输出
+# lib/<debug|release>/；g1api 与 g1api_sf 共用同一选择逻辑）
+set(LBCOMMON_REL ${CMAKE_CURRENT_SOURCE_DIR}/../../common/lib/release/liblbcommon.a)
+set(LBCOMMON_DBG ${CMAKE_CURRENT_SOURCE_DIR}/../../common/lib/debug/liblbcommon.a)
+
 add_library(g1api SHARED ${G1API_SRC})
 
 if(TCPDIRECT_FOUND)
@@ -126,13 +130,13 @@ if(TCPDIRECT_FOUND)
     target_include_directories(g1api_sf BEFORE PRIVATE ${ZF_INCLUDE_DIR})
     target_link_libraries(g1api_sf PRIVATE ${ZF_LINK_LIBS})
 
-    # 链接 lbcommon 静态库（sf 变体同需）：优先同次构建的 target，避免预编译归档缺失/过期
-    if(TARGET lbcommon)
-        target_link_libraries(g1api_sf PRIVATE lbcommon)
-    elseif(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../common/lib/liblbcommon.a)
-        target_link_libraries(g1api_sf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../common/lib/liblbcommon.a)
-    elseif(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../common/build/liblbcommon.a)
-        target_link_libraries(g1api_sf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../common/build/liblbcommon.a)
+    # 链接 lbcommon 静态库（sf 变体同需，路径变量在构建目标 1 前统一定义）
+    if(NOT CMAKE_BUILD_TYPE MATCHES "Debug" AND EXISTS ${LBCOMMON_REL})
+        target_link_libraries(g1api_sf PRIVATE ${LBCOMMON_REL})
+    elseif(EXISTS ${LBCOMMON_DBG})
+        target_link_libraries(g1api_sf PRIVATE ${LBCOMMON_DBG})
+    elseif(EXISTS ${LBCOMMON_REL})
+        target_link_libraries(g1api_sf PRIVATE ${LBCOMMON_REL})
     endif()
     target_link_libraries(g1api_sf PRIVATE pthread dl)
 
@@ -141,13 +145,14 @@ else()
     message(STATUS "TCPDirect: DISABLED → 仅产出 libg1api.so (socket-only, tcpdirect 选型双防线返回 UNSUPPORT_LINK)")
 endif()
 
-# 链接 lbcommon 静态库：优先同次构建的 target（common/lib、common/build 通常为空，命中即漏链）
-if(TARGET lbcommon)
-    target_link_libraries(g1api PRIVATE lbcommon)
-elseif(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../common/lib/liblbcommon.a)
-    target_link_libraries(g1api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../common/lib/liblbcommon.a)
-elseif(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../../common/build/liblbcommon.a)
-    target_link_libraries(g1api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../common/build/liblbcommon.a)
+# 链接 lbcommon 静态库（common 按构建类型输出 lib/<debug|release>/，
+# 首选与本目标构建类型一致的版本，缺失时回退另一版本）
+if(NOT CMAKE_BUILD_TYPE MATCHES "Debug" AND EXISTS ${LBCOMMON_REL})
+    target_link_libraries(g1api PRIVATE ${LBCOMMON_REL})
+elseif(EXISTS ${LBCOMMON_DBG})
+    target_link_libraries(g1api PRIVATE ${LBCOMMON_DBG})
+elseif(EXISTS ${LBCOMMON_REL})
+    target_link_libraries(g1api PRIVATE ${LBCOMMON_REL})
 endif()
 
 # 标准库 / 系统库

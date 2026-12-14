@@ -19,7 +19,7 @@
 #include "matomic.h"
 #include "mlog.h"
 #include "order_trade_type.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 
 #include <cstdint>
 
@@ -48,13 +48,13 @@ namespace lb_api
     int32 init(const api_config_impl &cfg, callback_manager *cb, lb_common::lb_log *log);
     /// api instance 调用，init 中
     /// 现实操作：注入极速柜台 core 链接发送队列与引擎操作出口
-    void init_trade(lb_common::que_mth_buf *que, link_engine_outop *link_outop)
+    void init_trade(lb_common::que_ccw_buf *que, link_engine_outop *link_outop)
     {
       trade_send_queue_ = que;
       trade_eng_op_ = link_outop;
     }
     /// 现实操作：注入 fpga GW 链接发送队列与引擎操作出口
-    void init_gateway(lb_common::que_mth_buf *que, link_engine_outop *link_outop)
+    void init_gateway(lb_common::que_ccw_buf *que, link_engine_outop *link_outop)
     {
       gw_send_queue_ = que;
       gw_eng_op_ = link_outop;
@@ -81,9 +81,9 @@ namespace lb_api
     void deal_send_error(char *msg_buf, int32 msg_len, int16 link_type, int32 err_ret);
 
     /// engine 调用，处理账户登陆事件
-    /// 成功返回消息长度，含消息头，0-不需重复登陆,<0 出错
-    /// 现实操作：对客户登录事件的 fpga GW 登录报单（组包）
-    int32 deal_cust_login(const acc_login_event_info &req, char *o_buf, int32 buf_len);
+    /// 成功返回 0, 非 0 出错
+    /// 现实操作：对客户登录事件的个微柜台登录报单（组包）
+    int32 deal_cust_login(int32 &o_msglen, const acc_login_event_info &req, char *o_buf, int32 buf_len);
 
     /// 现实操作：对登录/core 连接阶段失败事件的失败回调
     void ans_cust_login(const acc_login_event_info &req, int32 err_ret, const char *err_msg);
@@ -140,8 +140,8 @@ namespace lb_api
 
   private:
     fpga_cust_info client_info_;                         ///< 单一客户
-    lb_common::que_mth_buf *trade_send_queue_ = nullptr; ///< 极速柜台发送队列
-    lb_common::que_mth_buf *gw_send_queue_ = nullptr;    ///< 网关链接发送队列
+    lb_common::que_ccw_buf *trade_send_queue_ = nullptr; ///< 极速柜台发送队列
+    lb_common::que_ccw_buf *gw_send_queue_ = nullptr;    ///< 网关链接发送队列
     link_engine_outop *gw_eng_op_ = nullptr;             ///< 网关链接引擎导出的链接相关操作
     link_engine_outop *trade_eng_op_ = nullptr;          ///< 极速引擎导出的链接相关操作
   };

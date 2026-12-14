@@ -34,16 +34,25 @@ namespace lb_common
 
   int32 udp_ch::send_msg_fc(char *pmsg, int32 len)
   {
+    int32 i = 0;
     int32 ret;
     while (is_work())
     {
       ret = sendto(sysfd, pmsg, len, 0, (struct sockaddr *)&(remoteaddr), sizeof(sockaddr_in));
       if (unlikely(ret < 0))
       {
-        // EAGAIN/EWOULDBLOCK/EINTR 时加 CPU_PAUSE 避免紧密自旋浪费 CPU
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
-          CPU_PAUSE();
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
+          continue;
+        }
+        else if (errno == EINTR)
+        {
           continue;
         }
         else
@@ -80,15 +89,25 @@ namespace lb_common
 
   int32 udp_ch::recv_msg_fc(char *msgbuf, int32 len)
   {
+    int32 i = 0;
     int32 ret;
     do
     {
       ret = recvfrom(sysfd, msgbuf, len, 0, NULL, NULL);
       if (unlikely(ret < 0))
       {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
-          CPU_PAUSE();
+          i++;
+          if (i == 100)
+          {
+            sched_yield();
+            i = 0;
+          }
+          continue;
+        }
+        else if (errno == EINTR)
+        {
           continue;
         }
         else

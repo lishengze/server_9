@@ -13,11 +13,11 @@
 #include "comm_aio.h"
 #include "comm_errno.h"
 #include "comm_sys.h"
-#include "fix_pool.h"
 #include "mlock.h"
-#include "mutils.h"
+#include "pool_fixed.h"
 
 #include <cstring>
+#include <new>
 
 namespace lb_common
 {
@@ -57,7 +57,7 @@ namespace lb_common
     m_it *curbuf;          /**< 当前缓存指针 */
     int32 buf_pos;         /**< 缓存位置 */
     int32 bufflag;         /**< 缓存标志 */
-    fix_pool<m_it> *mpool; /**< 固定内存池指针 */
+    pool_fixed<m_it> *mpool; /**< 固定内存池指针 */
 
     /**
      * @brief 销毁缓存池
@@ -67,12 +67,13 @@ namespace lb_common
       buflock.lock();
       if (NULL != mpool && buf_pos >= 0)
       {
-        mpool->release(buf_pos);
+        mpool->release_mth(buf_pos);
         buf_pos = -1;
       }
       if (NULL != mpool && bufflag == 1)
       {
-        comm_utils::aligned_free(reinterpret_cast<void *>(mpool));
+        // 自建池：对象普通 new，池内整块内存由 pool_fixed 析构（close）释放
+        delete mpool;
       }
       mpool = NULL;
       curbuf = NULL;
@@ -92,7 +93,7 @@ namespace lb_common
      * @return int32 返回值含义：
      *         - >0 : o_msg有效
      *         - =0 : o_msg无效
-     *         - <0 : 通道接收出错
+     *         - <0 : 出错（含通道接收错误，或缓存长度耗尽 LBERR_OBJ_NUM_LIMIT——非通道错误）
      */
     template <class CH>
     int32 recv_msg(CH &pch, aio_msg &o_msg)
@@ -154,7 +155,7 @@ namespace lb_common
         int32 clen = deal_len < recvlen ? deal_len : recvlen;
         recvlen -= clen;
         m_it *tnbuf = NULL;
-        while ((buf_pos = mpool->take(tnbuf)) < 0)
+        while ((buf_pos = mpool->take_mth(tnbuf)) < 0)
         {
         };
         CACHE_PREFETCH_L2(tnbuf, 1);
@@ -177,8 +178,7 @@ namespace lb_common
     /**
      * @brief 判断接收的消息是否存在未处理的
      *
-     * @return true 处理完成
-     * @return false 处理未完成
+     * @return 恒返回 true——真判定 (recvlen == 0) 已被注释，勿据此判断残留
      */
     FORCE_INLINE bool is_complete() const { return true; } //(recvlen == 0);}
 
@@ -192,7 +192,7 @@ namespace lb_common
     FORCE_INLINE void cmt_buf(int64 buf_addr, int32 cmt_len)
     {
       int32 tpos = (int32)(buf_addr & 0x7fffffff);
-      mpool->release(tpos);
+      mpool->release_mth(tpos);
     }
 
     /**
@@ -246,24 +246,25 @@ namespace lb_common
         attr.oncerecvlen = attr.maxmsglen;
       onerecvlen = attr.oncerecvlen;
 
-      int64 ts_pool = sizeof(fix_pool<m_it>);
-      ts_pool = ALIGN_UP(ts_pool, CACHE_ALIGN_SIZE);
-      int64 ts = fix_pool<m_it>::need_buf_size(attr.buf_size);
-      ts += ts_pool;
-      ts = ALIGN_UP(ts, CACHE_ALIGN_SIZE);
-      void *tpm = comm_utils::aligned_malloc(ts, CACHE_ALIGN_SIZE);
-      if (NULL == tpm)
+      // 自建池：操作类对象普通 new，头部/空闲链/数据数组整块由
+      // pool_fixed::init(tnum) 内部申请（new 路径），析构时整块释放
+      mpool = new (std::nothrow) pool_fixed<m_it>();
+      if (unlikely(NULL == mpool))
       {
         buflock.unlock();
         return LBERR_MEM_ALLOC_FAIL;
       }
-      mpool = new (tpm) fix_pool<m_it>(); // reinterpret_cast<fix_pool<m_it> *>(tpm);
-      char *tpc = static_cast<char *>(tpm);
-      tpc += ts_pool;
-      mpool->init(static_cast<void *>(tpc), ts - ts_pool, 0);
+      int32 pret = mpool->init(attr.buf_size);
+      if (unlikely(pret != 0))
+      {
+        delete mpool;
+        mpool = NULL;
+        buflock.unlock();
+        return pret;
+      }
       bufflag = 1;
 
-      while ((buf_pos = mpool->take(curbuf)) < 0)
+      while ((buf_pos = mpool->take_mth(curbuf)) < 0)
       {
       };
 
@@ -277,7 +278,7 @@ namespace lb_common
      * @param[in,out] attr AIO属性配置
      * @param[in] share_pool 共享的固定内存池指针
      */
-    void init_buf(aio_attr &attr, fix_pool<m_it> *share_pool)
+    void init_buf(aio_attr &attr, pool_fixed<m_it> *share_pool)
     {
       assert(NULL != share_pool);
       assert(attr.maxmsglen > 0 && attr.buf_size > 0);
@@ -300,7 +301,7 @@ namespace lb_common
         // 正确做法是 close_buf() 后再 init_buf()。
         if (buf_pos < 0 || curbuf == NULL)
         {
-          while ((buf_pos = mpool->take(curbuf)) < 0)
+          while ((buf_pos = mpool->take_mth(curbuf)) < 0)
           {
           };
         }
@@ -314,7 +315,7 @@ namespace lb_common
       bufflag = 0;
       mpool = share_pool;
 
-      while ((buf_pos = mpool->take(curbuf)) < 0)
+      while ((buf_pos = mpool->take_mth(curbuf)) < 0)
       {
       };
 
@@ -361,7 +362,7 @@ namespace lb_common
   typedef aio_pool_item<AIO_RECV_POOL_DEFAULT_LEN> aio_mtu_pool_it;
 
   /** @brief AIO MTU固定内存池类型 */
-  typedef fix_pool<aio_mtu_pool_it> aio_mtu_pool;
+  typedef pool_fixed<aio_mtu_pool_it> aio_mtu_pool;
 
   /** @brief AIO MTU接收缓存池类型 */
   typedef aio_recv_pool<AIO_RECV_POOL_DEFAULT_LEN> aio_recv_mtu_pool;

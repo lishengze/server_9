@@ -8,7 +8,7 @@
 
 #include "comm_sys.h"
 #include "mthread.h"
-#include "que_mth_buf.h"
+#include "que_ccw_buf.h"
 #include "wait_poll.h"
 
 #include "api_event_msg.h"
